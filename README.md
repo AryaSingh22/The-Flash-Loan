@@ -110,8 +110,8 @@ The arbitrage bot is implemented in both JavaScript and TypeScript:
 
 ```bash
 # Clone the repository
-git clone <repository-url>
-cd FlashLoan
+git clone https://github.com/AryaSingh22/The-Flash-Loan.git
+cd The-Flash-Loan
 
 # Install dependencies
 npm install
