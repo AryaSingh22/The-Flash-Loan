@@ -86,7 +86,10 @@ async function monitor(market, options, journal, historyCount = 0, limit = Infin
   if (!urls.length) throw Error("Set POLYGON_RPC_URL");
   const tip = parseUnits(env.HISTORY_TIP_GWEI ?? "30", "gwei");
   if (tip < 0n) throw Error("HISTORY_TIP_GWEI must be nonnegative");
-  const providers = urls.map(url => new JsonRpcProvider(validateEndpoint(url, "https"), 137));
+  const verify = env.VERIFY_RPC === "yes";
+  if (!["yes", "no"].includes(env.VERIFY_RPC ?? "no")) throw Error("Invalid VERIFY_RPC");
+  if (verify && urls.length < 2) throw Error("Set two independent RPCs for VERIFY_RPC");
+  const providers = urls.map(url => new JsonRpcProvider(validateEndpoint(url, "https"), 137, { cacheTimeout: -1 }));
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.once("SIGINT", stop);
@@ -111,11 +114,15 @@ async function monitor(market, options, journal, historyCount = 0, limit = Infin
           const block = n === head.number ? head : await provider.getBlock(n);
           if (!block || block.number !== n) throw Error("Missing block");
           const historical = historyCount || n !== head.number;
-          const [state, quote] = await Promise.all([
+          const arrived = Date.now();
+          const [state, quote, witness] = await Promise.all([
             atHead(provider, market, block, previous),
             historical ? { maxFeePerGas: block.baseFeePerGas * 2n + tip, maxPriorityFeePerGas: tip }
               : provider.getFeeData(),
+            verify ? providers[1 - index].getBlock(n) : undefined,
           ]);
+          if (verify && witness?.hash !== block.hash) throw Error("RPC disagreement");
+          state.observation = { arrived, rpc: index, verified: verify };
           const fees = { baseFeePerGas: block.baseFeePerGas, maxFeePerGas: quote.maxFeePerGas,
             maxPriorityFeePerGas: quote.maxPriorityFeePerGas, gasPrice: quote.gasPrice, historical: Boolean(historical) };
           const started = performance.now();

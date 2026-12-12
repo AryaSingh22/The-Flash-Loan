@@ -1,3 +1,48 @@
+# v4 Polygon research sample
+
+On 12 December 2026 the read-only checks used Polygon block
+[98,926,241](https://polygonscan.com/block/98926241), hash
+`0xaee03d5a0df2553ae7b295f6deddfcc61ddcf369a3fd62fd5d71dd937fb40fa6`.
+The 60 factory lookups found 59 pools. Of those, 57 had usable reserves or
+active liquidity. The depth ladder returned 273 of 285 probes.
+
+For 100 USDC.e the highest gross output was 0.068189957411030935 WETH on
+Uniswap V3 at 500 ppm. Pricing that exact output required 100 USDC.e.
+All six direct input and output checks against QuickSwap, SushiSwap and
+QuoterV2 matched the batched adapter to the token unit. The input search
+rejected one leg. The reverse search rejected 26. Rankings only cover the
+remaining complete paths.
+
+| Two-leg family | Complete quotes | Positive gross | Best gross USDC.e | Best forecast net USDC.e |
+| --- | ---: | ---: | ---: | ---: |
+| V2 | 18 | 0 | -0.158738 | -0.163649 |
+| V3 | 114 | 0 | -0.006327 | -0.015565 |
+| Mixed | 159 | 0 | -0.012605 | -0.019350 |
+
+The shadow scan discarded nine failed legs. All 291 complete comparisons
+lost money before gas. They share one market snapshot. These results give
+no basis for deploying a new executor or estimating long-run profit.
+
+To reproduce with an RPC that retains this block, use a fresh shell.
+
+```powershell
+$env:RESEARCH_BLOCK = "98926241"
+$env:LOAN_USDC = "25,100,250"
+$env:HISTORY_TIP_GWEI = "30"
+npm run census
+npm run shadow
+npm run test:quotes
+npm run quote -- USDC.e WETH 100 in
+npm run quote -- USDC.e WETH 0.068189957411030935 out
+```
+
+RPC gas limits can affect failed legs and quoter gas estimates. A separate
+two-provider history check recorded 12 consecutive blocks from 98,926,415
+through 98,926,426. All hashes agreed. The recorder used 11 incremental
+reads. The scorecard found one distinct reserve state and skipped 11
+redundant route searches while recomputing gas. None of the 72 V2 quotes
+qualified. This was historical catch-up with no live fills.
+
 # v3 measurement record
 
 Measured on 12 December 2026 using Node 22.15.1, Hardhat 2.28.4 and the

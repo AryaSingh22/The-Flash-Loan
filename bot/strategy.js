@@ -1,6 +1,7 @@
 const { parseUnits, formatUnits } = require("ethers");
 const { gasInUsdc, snapshot } = require("./pools");
 const { routes, sizes, price } = require("./routes");
+const { gasLimit } = require("./economics");
 
 const polygon = {
   multicall: "0xcA11bde05977b3631167028862bE2a173976CA11",
@@ -42,8 +43,6 @@ function settings(env = {}) {
   if (!["fixed", "auto"].includes(sizing)) throw Error("Invalid SIZE_MODE");
   return { amounts, minNet, slippage: BigInt(slip), strategy, sizing };
 }
-
-const gasLimit = 1_200_000n;
 
 async function scan(provider, market, options) {
   const [state, fees] = await Promise.all([snapshot(provider, market), provider.getFeeData()]);

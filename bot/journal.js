@@ -1,6 +1,7 @@
 const { DatabaseSync } = require("node:sqlite");
 const { mkdirSync } = require("node:fs");
 const { dirname } = require("node:path");
+const { createHash } = require("node:crypto");
 const { unpack } = require("./pools");
 const { fill } = require("./replay");
 
@@ -12,12 +13,18 @@ function decode(value) {
   return JSON.parse(value, (_, v) => typeof v === "string" && /^-?\d+n$/.test(v) ? BigInt(v.slice(0, -1)) : v);
 }
 
+function fingerprint(results) {
+  // Ignore the trailing blockTimestampLast word in getReserves.
+  return createHash("sha256").update(encode(results.map(v => v?.slice(0, 130).toLowerCase()))).digest("hex");
+}
+
 // One transaction per block. Only market data and decisions are persisted.
 // A new canonical branch invalidates every descendant of the previous branch.
 class Journal {
-  constructor(path) {
-    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-    this.db = new DatabaseSync(path);
+  constructor(path, readOnly = false) {
+    if (!readOnly && path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+    this.db = new DatabaseSync(path, { readOnly });
+    if (readOnly) return;
     this.db.exec(`
       PRAGMA journal_mode=WAL;
       PRAGMA busy_timeout=5000;
@@ -32,6 +39,10 @@ class Journal {
       CREATE TABLE IF NOT EXISTS outcomes (
         height INTEGER PRIMARY KEY, day INTEGER, volume INTEGER, status TEXT, net INTEGER
       );
+      CREATE TABLE IF NOT EXISTS observations (
+        height INTEGER PRIMARY KEY, fingerprint TEXT, events TEXT, metadata TEXT
+      );
+      CREATE INDEX IF NOT EXISTS outcomes_day ON outcomes(day, height);
     `);
   }
 
@@ -53,6 +64,12 @@ class Journal {
       if (parent && parent !== block.parentHash) throw Error("Reconcile the fork before recording this block");
       this.db.prepare("DELETE FROM blocks WHERE height >= ?").run(block.number);
       this.db.prepare("DELETE FROM outcomes WHERE height >= ?").run(block.number);
+      this.db.prepare("DELETE FROM observations WHERE height >= ?").run(block.number);
+      const metadata = { ...state.observation, version: 4, recorded: Date.now(),
+        tokens: market && [market.usdc, market.wpol, market.weth, market.dai] };
+      this.db.prepare("INSERT INTO observations VALUES (?, ?, ?, ?)").run(
+        block.number, fingerprint(results), encode(state.events ?? null), encode(metadata)
+      );
       if (market) {
         const day = Math.floor(block.timestamp / 86400);
         const prior = this.db.prepare("SELECT volume FROM outcomes WHERE day = ? ORDER BY height DESC LIMIT 1").get(day);
@@ -81,9 +98,14 @@ class Journal {
     }
   }
 
-  *frames(market) {
+  *frames(market, detailed = false) {
     // Read bounded pages inside one snapshot even if recording is still running.
-    const page = this.db.prepare("SELECT height,hash,parent,timestamp,reserves,fees FROM blocks WHERE height > ? ORDER BY height LIMIT 256");
+    const include = detailed && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observations'").get();
+    const page = this.db.prepare(`SELECT height,hash,parent,timestamp,reserves,fees,elapsed_ms
+      ${detailed ? ",options" : ""}
+      ${include ? ",fingerprint,events,metadata" : ""} FROM blocks
+      ${include ? "LEFT JOIN observations USING(height)" : ""}
+      WHERE height > ? ORDER BY height LIMIT 256`);
     let height = -1;
     this.db.exec("BEGIN");
     try {
@@ -93,7 +115,16 @@ class Journal {
         for (const row of rows) {
           height = row.height;
           const block = { number: height, hash: row.hash, parentHash: row.parent, timestamp: row.timestamp };
-          yield { state: unpack(market, block, decode(row.reserves)), fees: decode(row.fees) };
+          const results = decode(row.reserves);
+          const frame = { state: unpack(market, block, results), fees: decode(row.fees) };
+          if (detailed) {
+            frame.fingerprint = row.fingerprint ?? fingerprint(results);
+            frame.events = row.events ? decode(row.events) : null;
+            frame.metadata = row.metadata ? decode(row.metadata) : {};
+            frame.recordedOptions = decode(row.options);
+            frame.elapsed = row.elapsed_ms;
+          }
+          yield frame;
         }
       }
     } finally {
@@ -121,4 +152,4 @@ class Journal {
   close() { this.db.close(); }
 }
 
-module.exports = { Journal };
+module.exports = { Journal, fingerprint };

@@ -31,6 +31,11 @@ function amountOut(pool, input) {
   return adjusted * pool.output / (pool.input * 1000n + adjusted);
 }
 
+function amountIn(pool, output) {
+  if (output <= 0n || output >= pool.output) return null;
+  return pool.input * output * 1000n / ((pool.output - output) * 997n) + 1n;
+}
+
 function price(route, amount, slippage, locked) {
   const routers = [], minOut = [];
   let output = amount, borrow;
@@ -40,7 +45,7 @@ function price(route, amount, slippage, locked) {
       const source = leg[0];
       borrow = locked?.borrow ?? amountOut(source, amount);
       if (!borrow || borrow >= source.output) return null;
-      repayment = source.input * borrow * 1000n / ((source.output - borrow) * 997n) + 1n;
+      repayment = amountIn(source, borrow);
       if (repayment > amount) return null;
       output = borrow;
       routers.push(source.router);
@@ -108,4 +113,4 @@ function sizes(book, options, available) {
   return [...values].sort((a, b) => Number(a - b));
 }
 
-module.exports = { routes, price, sizes };
+module.exports = { routes, price, sizes, amountIn, amountOut };

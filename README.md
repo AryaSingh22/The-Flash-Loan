@@ -1,4 +1,27 @@
-# Polygon flash arbitrage v3
+# Polygon quote research and flash arbitrage v4
+
+Compare Polygon swap quotes at one block, inspect depth and test whether
+spreads survive costs and delay. The v4 commands are read-only. Only the
+existing V2 executor supports settlement.
+
+## Compare quotes
+
+After `npm ci`, set `POLYGON_RPC_URL` to an HTTPS Polygon endpoint in your
+shell or copy [.env.example](.env.example) to `.env` in a fresh checkout.
+
+```powershell
+npm run census
+npm run quote -- USDC.e WETH 100 in
+npm run quote -- USDC.e WETH 0.05 out
+npm run shadow
+npm run test:quotes
+```
+
+[Research guide](RESEARCH.md) covers the private API, gas assumptions,
+offline order matching and scorecard. [Results](RESULTS.md) includes the
+Polygon sample, rejected quotes and reproducible checks.
+
+## V2 strategies
 
 Compare two-pool flash swaps and three-swap triangles on QuickSwap V2 and
 SushiSwap V2. Record a market session, replay it offline and inspect every
@@ -50,6 +73,7 @@ npm run scan
 npm run history -- 20
 npm run paper -- 10
 npm run stats
+npm run scorecard
 npm run backtest
 ```
 
@@ -60,6 +84,7 @@ npm run backtest
 | `npm run history -- 20` | Append missing blocks within the latest 20-block window. Use a new journal for a different historical window. The maximum window is 10,000. |
 | `npm run paper` | Record until Ctrl+C. Append `-- 10` to stop after ten new rows including catch-up blocks. |
 | `npm run stats` | Summarize recorded decisions, gaps, modeled fills and reverts. Works offline. |
+| `npm run scorecard` | Compare distinct V2 states, transaction updates, gas forecasts and delayed fills offline. |
 | `npm run backtest` | Re-evaluate recorded reserves using current strategy settings. Print and save a report without network access. |
 | `npm run test:fork` | Verify both strategies against deployed pools in an in-memory Hardhat fork. The positive cases use synthetic price changes. |
 | `npm run compile` | Rebuild the contract and ABI. |

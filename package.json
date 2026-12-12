@@ -1,8 +1,8 @@
 {
   "name": "polygon-flash-arbitrage",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "private": true,
-  "description": "Scan and execute Uniswap V2 flash swap routes on Polygon",
+  "description": "Compare Polygon V2 and V3 quotes and replay flash swap strategies",
   "license": "MIT",
   "engines": {
     "node": ">=22.13.0"
@@ -14,7 +14,14 @@
     "benchmark": "hardhat run scripts/benchmark.js --network hardhat",
     "test": "hardhat test --network hardhat",
     "test:fork": "hardhat run scripts/check-fork.js --network hardhat",
+    "test:quotes": "node scripts/check-quotes.js",
     "scan": "node bot/arbitrage-bot.js scan",
+    "quote": "node bot/research.js quote",
+    "census": "node bot/research.js census",
+    "shadow": "node bot/research.js shadow",
+    "intents": "node bot/research.js intents",
+    "scorecard": "node bot/research.js scorecard",
+    "service": "node bot/research.js service",
     "watch": "node bot/arbitrage-bot.js watch",
     "deploy:polygon": "npm run compile && node bot/arbitrage-bot.js deploy",
     "execute:polygon": "node bot/arbitrage-bot.js execute",

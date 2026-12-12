@@ -93,21 +93,31 @@ const sync = id("Sync(uint112,uint112)");
 // Gaps, reorgs and periodic reconciliation require fresh pool reads.
 async function atHead(provider, market, block, previous) {
   if (previous && block.number === previous.block.number + 1 &&
-      previous.block.hash === block.parentHash && block.number % 32 !== 0) {
+      previous.block.hash === block.parentHash) {
     const addresses = targets(market);
     const position = new Map(addresses.map((address, i) => [address.toLowerCase(), i]));
     try {
       const logs = await provider.getLogs({ blockHash: block.hash, address: addresses, topics: [sync] });
       const results = previous.results.slice();
+      const events = [];
       for (const log of logs.sort((a, b) => a.index - b.index)) {
         const i = position.get(log.address.toLowerCase());
-        if (i === undefined || log.removed || log.blockHash !== block.hash || log.data.length !== 130) {
+        if (i === undefined || log.removed || log.blockHash !== block.hash || !/^0x[0-9a-f]{128}$/i.test(log.data) ||
+            !Number.isSafeInteger(log.index) || !Number.isSafeInteger(log.transactionIndex) ||
+            log.index < 0 || log.transactionIndex < 0 || events.at(-1)?.index >= log.index ||
+            events.at(-1)?.tx > log.transactionIndex) {
           throw Error("Invalid pool update");
         }
         // Sync carries two ABI words. getReserves adds a third (unused timestamp).
         results[i] = log.data + "0".repeat(64);
+        events.push({ pool: i, tx: log.transactionIndex, index: log.index, data: log.data });
       }
-      return { ...unpack(market, block, results), source: "sync" };
+      if (block.number % 32 !== 0) return { ...unpack(market, block, results), source: "sync", events };
+      const checkpoint = await snapshot(provider, market, block.number);
+      if (results.every((r, i) => r?.slice(0, 130) === checkpoint.results[i]?.slice(0, 130)) &&
+          (await provider.getBlock(block.number))?.hash === block.hash) {
+        return { ...checkpoint, block, source: "snapshot", events };
+      }
     } catch {
       // Some RPCs reject blockHash log filters. Read a full snapshot instead.
     }
