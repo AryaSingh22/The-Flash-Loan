@@ -1,5 +1,6 @@
 const { parseUnits, formatUnits } = require("ethers");
-const { gasInUsdc, snapshot, quoteTriangle } = require("./pools");
+const { gasInUsdc, snapshot } = require("./pools");
+const { routes, sizes, price } = require("./routes");
 
 const polygon = {
   multicall: "0xcA11bde05977b3631167028862bE2a173976CA11",
@@ -35,13 +36,21 @@ function settings(env = {}) {
   const slip = env.SLIPPAGE_BPS ?? "30";
   if (minNet <= 0n) throw Error("MIN_NET_USDC must be positive");
   if (!/^\d+$/.test(slip) || BigInt(slip) > 500n) throw Error("SLIPPAGE_BPS must be 0 to 500");
-  return { amounts, minNet, slippage: BigInt(slip) };
+  const strategy = env.STRATEGY ?? "both";
+  if (!["triangle", "two-pool", "both"].includes(strategy)) throw Error("Invalid STRATEGY");
+  const sizing = env.SIZE_MODE ?? "fixed";
+  if (!["fixed", "auto"].includes(sizing)) throw Error("Invalid SIZE_MODE");
+  return { amounts, minNet, slippage: BigInt(slip), strategy, sizing };
 }
 
 const gasLimit = 1_200_000n;
 
 async function scan(provider, market, options) {
-  const [{ block, pools, lender }, fees] = await Promise.all([snapshot(provider, market), provider.getFeeData()]);
+  const [state, fees] = await Promise.all([snapshot(provider, market), provider.getFeeData()]);
+  return evaluate(state, market, options, fees);
+}
+
+function evaluate({ block, pools, lender }, market, options, fees) {
   const gasPrice = fees.maxFeePerGas ?? fees.gasPrice;
   if (!block || !gasPrice || gasPrice < 0n) throw Error("Missing block or gas price");
   const tx = fees.maxFeePerGas != null && fees.maxPriorityFeePerGas != null
@@ -49,40 +58,44 @@ async function scan(provider, market, options) {
     : { gasLimit, gasPrice };
 
   const gasBudget = gasInUsdc(lender, gasLimit * gasPrice);
-  let best, checked = 0;
+  const book = routes(pools, market, options.strategy);
+  const candidates = [];
   const comparison = [];
-  for (const amount of options.amounts) {
+  let best;
+  for (const amount of sizes(book, options, lender[0])) {
     const row = { amount, floorNet: undefined };
     comparison.push(row);
-    if (amount >= lender[0]) continue;
-    const repayment = (amount * 1000n + 996n) / 997n;
-    for (const daiFirst of [false, true]) {
-      const quote = quoteTriangle(pools, market, daiFirst, amount, options.slippage);
+    for (const route of book) {
+      if (route.kind === "triangle" && amount >= lender[0]) continue;
+      const quote = price(route, amount, options.slippage);
       if (!quote) continue;
-      const { routers, minOut, output } = quote;
-      const floorNet = minOut[2] - repayment - gasBudget;
-      checked++;
+      const { output, repayment, minOut } = quote;
+      const net = output - repayment - gasBudget;
+      const floorNet = minOut.at(-1) - repayment - gasBudget;
+      const eligible = floorNet >= options.minNet;
+      candidates.push({ route: route.name, amount, output, repayment, net, floorNet, eligible });
       if (row.floorNet === undefined || floorNet > row.floorNet) row.floorNet = floorNet;
-      // A smaller loan wins ties. Build a plan only when the leader changes.
       if (best && (floorNet < best.floorNet || (floorNet === best.floorNet && amount >= best.plan.amount))) continue;
-      best = {
-        plan: { amount, daiFirst, routers, minOut, minProfit: options.minNet + gasBudget, deadline: block.timestamp + 90 },
-        output, repayment, net: output - repayment - gasBudget, floorNet,
-        eligible: floorNet >= options.minNet,
-      };
+      const common = { amount, minProfit: options.minNet + gasBudget, deadline: block.timestamp + 90 };
+      const plan = route.kind === "triangle"
+        ? { ...common, daiFirst: route.daiFirst, routers: quote.routers, minOut }
+        : { ...common, token: route.token, source: quote.routers[0], borrow: quote.borrow, minOut: minOut[0] };
+      best = { kind: route.kind, route: route.name, plan, output, repayment, net, floorNet, eligible };
     }
   }
   if (!best) throw Error("No complete route with sufficient liquidity for these sizes");
-  return { ...best, block: block.number, tx, gasBudget, checked, comparison };
+  return { ...best, block: block.number, tx, gasBudget, checked: candidates.length, comparison, candidates };
 }
 
 function report(result, market) {
   const { plan, block, output, repayment, gasBudget, net, eligible } = result;
-  const path = plan.daiFirst ? "DAI -> WETH" : "WETH -> DAI";
-  const venues = plan.routers.map(r => r === market.quick ? "QuickSwap" : "SushiSwap");
+  const path = result.kind === "two-pool" ? (plan.token === market.dai ? "DAI" : "WETH")
+    : plan.daiFirst ? "DAI -> WETH" : "WETH -> DAI";
+  const routers = plan.routers ?? [plan.source, plan.source === market.quick ? market.sushi : market.quick];
+  const venues = routers.map(r => r === market.quick ? "QuickSwap" : "SushiSwap");
   const usd = n => formatUnits(n, 6);
-  console.log(`Block ${block} | ${result.checked} quotes | ${usd(plan.amount)} USDC.e -> ${path} -> USDC.e | ${venues.join(" / ")}`);
-  if (result.comparison.length > 1) {
+  console.log(`Block ${block} | ${result.checked} quotes | ${result.kind} | ${usd(plan.amount)} USDC.e -> ${path} -> USDC.e | ${venues.join(" / ")}`);
+  if (result.comparison.length > 1 && result.comparison.length <= 8) {
     const sizes = result.comparison.map(({ amount, floorNet }) =>
       `${usd(amount)} -> ${floorNet === undefined ? "unavailable" : usd(floorNet)}`
     );
@@ -96,8 +109,9 @@ function report(result, market) {
 async function execute(executor, result) {
   if (!result.eligible) throw Error("Trade does not meet the configured limits");
   const { plan, tx } = result;
-  await executor.initiateFlashLoan.staticCall(plan, tx);
-  const sent = await executor.initiateFlashLoan(plan, tx);
+  const method = result.kind === "two-pool" ? executor.initiateSpread : executor.initiateFlashLoan;
+  await method.staticCall(plan, tx);
+  const sent = await method(plan, tx);
   console.log("Submitted", sent.hash);
   const receipt = await sent.wait();
   const event = receipt.logs.find(log =>
@@ -108,4 +122,4 @@ async function execute(executor, result) {
   return receipt;
 }
 
-module.exports = { polygon, constructorArgs, settings, scan, report, execute };
+module.exports = { polygon, constructorArgs, settings, scan, evaluate, report, execute };

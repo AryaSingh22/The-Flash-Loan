@@ -1,10 +1,17 @@
-# Polygon flash arbitrage
+# Polygon flash arbitrage v3
 
-A command-line scanner and Solidity executor for a three-swap loop on Polygon PoS.
-The bot quotes both directions of **USDC.e → WETH → DAI → USDC.e** and chooses
-QuickSwap V2 or SushiSwap V2 separately for each swap. A QuickSwap USDC.e/WPOL
-pair supplies the flash swap. The executor repays that pair in USDC.e and sends
-the surplus to its owner.
+Compare two-pool flash swaps and three-swap triangles on QuickSwap V2 and
+SushiSwap V2. Record a market session, replay it offline and inspect every
+quote without connecting a wallet. [Measured results and limitations](RESULTS.md)
+
+| Strategy | How it works |
+| --- | --- |
+| Two-pool | Borrow WETH or DAI against a USDC.e repayment cap. Sell it on the other exchange. Repay the first pool in USDC.e. |
+| Triangle | Borrow USDC.e from the QuickSwap USDC.e/WPOL pair. Trade through WETH and DAI in either order, then repay in USDC.e. |
+
+Both use the same owner, pause, price, deadline, minimum profit and daily
+volume checks. The contract authenticates one callback for the selected pair,
+amounts and plan. It pays the surplus to the owner.
 
 ## Run the local demo
 
@@ -23,90 +30,101 @@ npm start
 npm test
 ```
 
-No wallet, RPC, or separate bot install is needed. The demo deploys two Uniswap
-V2 factories and routers on Hardhat, funds real pair contracts with test tokens
-and runs the same strategy used by the scanner. The first market has a synthetic
-price difference. The second has balanced pools.
+The demo uses two local V2 factories and test liquidity. It settles a triangle,
+chooses a two-pool size automatically, then skips a balanced market. No keys,
+RPC or extra bot install are needed. The compiler comes from the lockfile.
 
-```text
-100.0 USDC.e -> WETH -> DAI -> USDC.e | QuickSwap / SushiSwap / QuickSwap
-Settled | owner received 3.725392 USDC.e before gas
-Control run | balanced pools
-Skip: below minimum after gas and slippage
-```
+Run `npm run benchmark` for 30 timed local scans after five warmups, then a
+comparison that restores the same initial reserves before each settlement.
+The scan timer excludes setup, compilation, mining and transaction confirmation.
 
-These values come from the fixture. They say nothing about available live returns.
-The test suite checks repayment, payout, both directions, stale prices, slippage,
-authorization, daily limits and rollback. The compiler comes from the lockfile.
+## Collect and replay observations
 
-### Measure performance
-
-Run `npm run benchmark` on the local network. It warms up five times, measures
-30 scans across three loan sizes and both directions, then settles the selected
-trade. It reports median and 95th-percentile scan time, reserve reads, and gas
-used. The timer excludes fixture setup, compilation and block mining. Gas measures
-contract work. Live confirmation time also depends on the network.
-
-## Scan Polygon without a wallet
-
-Copy [.env.example](.env.example) to `.env` in the root. The example uses a
-public RPC. You can replace it with your own HTTPS Polygon endpoint (chain 137).
-In PowerShell, if you don't already have a configuration, run
+Use the root [.env.example](.env.example) for public read-only endpoints. If
+you already have a local configuration, add only the new settings you want.
+From PowerShell on a fresh checkout run
 
 ```powershell
 Copy-Item .env.example .env
 npm run scan
+npm run history -- 20
+npm run paper -- 10
+npm run stats
+npm run backtest
 ```
 
 | Command | Behavior |
 | --- | --- |
-| `npm run scan` | Quote the latest block once and print the best direction, venues, repayment, gas budget and estimated net. |
-| `npm run watch` | Start a scan every five seconds without overlapping runs, suppress duplicate block reports and stop with Ctrl+C. |
-| `npm run test:fork` | Read Polygon state into a disposable local Hardhat fork. Requires an RPC that permits fork reads. |
-| `npm run compile` | Compile the contract and regenerate its ABI locally. |
+| `npm run scan` | Quote the latest state once. |
+| `npm run watch` | Print quotes as new blocks arrive without creating a database. |
+| `npm run history -- 20` | Append missing blocks within the latest 20-block window. Use a new journal for a different historical window. The maximum window is 10,000. |
+| `npm run paper` | Record until Ctrl+C. Append `-- 10` to stop after ten new rows including catch-up blocks. |
+| `npm run stats` | Summarize recorded decisions, gaps, modeled fills and reverts. Works offline. |
+| `npm run backtest` | Re-evaluate recorded reserves using current strategy settings. Print and save a report without network access. |
+| `npm run test:fork` | Verify both strategies against deployed pools in an in-memory Hardhat fork. The positive cases use synthetic price changes. |
+| `npm run compile` | Rebuild the contract and ABI. |
 
-Scan and watch never sign transactions. The fork check first requires the callback
-and all swaps to reach an intentionally impossible profit threshold. It then
-uses simulated funds to change a pool price on the local copy and checks exact
-repayment and payout. No fork transactions are broadcast. Fork results depend
-on current liquidity, oracle freshness and RPC access.
+### Configuration
 
-### Quote settings
-
-| Variable | Default | Meaning |
+| Variable | Default in example | Meaning |
 | --- | --- | --- |
-| `LOAN_USDC` | 100 | One amount or up to 20 comma-separated amounts, each from 1 to 10,000 USDC.e |
-| `MIN_NET_USDC` | 1 | Required positive USDC.e surplus after the estimated gas budget |
-| `SLIPPAGE_BPS` | 30 | Tolerance against each quoted output, from 0 to 500 basis points |
+| `STRATEGY` | both | `triangle`, `two-pool` or `both`. Both evaluates up to six routes per size. |
+| `SIZE_MODE` | fixed | `fixed` uses listed amounts only. `auto` adds sizes between 1 and the largest configured amount. Applies to execution too. |
+| `LOAN_USDC` | 100 | Up to 20 comma-separated USDC.e amounts from 1 to 10,000. Two-pool amounts cap the debt, not the WETH or DAI quantity. |
+| `MIN_NET_USDC` | 1 | Positive surplus required after the estimated gas budget. |
+| `SLIPPAGE_BPS` | 30 | Minimum output tolerance from 0 to 500 basis points. |
+| `JOURNAL_PATH` | data/polygon.sqlite | Local SQLite database, excluded from Git. Node 22 may print an experimental SQLite warning. |
+| `HISTORY_TIP_GWEI` | 30 | Assumed priority fee for historical and catch-up blocks. Their fee ceiling is twice the recorded base fee plus this value. |
 
-To compare sizes, set `LOAN_USDC=25,100,250` in `.env` and run `npm run scan`.
-The scanner prints the best estimated net for each size after slippage and gas.
-It ranks the two directions for each amount and selects the highest net, breaking
-ties in favor of a smaller loan. Only listed amounts are considered for execution.
-The largest amount can produce less profit because larger swaps move the pool price.
+To compare the two strategies on identical data, record once and run
 
-The base asset is **bridged USDC.e** with six decimals. See [strategy.js](bot/strategy.js)
-for token and venue addresses. On Polygon the [pool reader](bot/pools.js) uses
-[Multicall3](https://polygonscan.com/address/0xcA11bde05977b3631167028862bE2a173976CA11#code)
-to read seven pools and the block timestamp in one `eth_call`. Fee data is
-requested in parallel. The local demo reads the same reserves with seven
-concurrent calls pinned to one block. Both paths reuse fresh balances across
-all sizes, skip empty pools and exclude loans at or above the lender's reserve.
-The fork test checks the configured addresses against both factories and
-compares swap outputs and gas conversion with router quotes.
+```powershell
+$env:LOAN_USDC = "25,100,250"
+$env:STRATEGY = "triangle"
+npm run backtest
+$env:STRATEGY = "both"
+$env:SIZE_MODE = "auto"
+npm run backtest
+```
 
-The executor looks up pairs through the selected venues' factories. It sends
-the principal to the first pair, then each pair forwards its output directly
-to the next. This eliminates router approvals and intermediate transfers
-through the executor. Each swap enforces its own minimum output. The executor
-checks the final USDC.e balance increase before repayment and payout.
+These environment overrides remain in the current shell. Review them before
+using any transaction command.
 
-The [V2 same-token repayment](https://developers.uniswap.org/docs/protocols/v2/guides/flash-swaps)
-is rounded up to the next whole base unit when needed. The bot prices the full
-1,200,000 gas limit at the transaction fee ceiling and quotes the USDC.e needed
-to buy that amount of WPOL. It requires the final slippage-adjusted output to
-cover repayment, this budget and the net target. Gas is actually paid in POL.
-The conversion is an estimate and can change before inclusion.
+### How it works
+
+- [Market data](bot/monitor.js) uses `POLYGON_WS_URL` for new-head notifications
+  and `POLYGON_RPC_URL` for chain data. Without WebSockets it polls over HTTPS.
+  `POLYGON_FALLBACK_URL` is optional for watch, paper and history. A journal
+  reconciles reorganizations up to 128 blocks and replaces orphaned rows.
+  A live restart catches up by at most 128 blocks. Larger gaps appear in stats.
+- [Pool reads](bot/pools.js) fetch all seven reserves in a single Polygon
+  [Multicall3](https://polygonscan.com/address/0xcA11bde05977b3631167028862bE2a173976CA11#code)
+  call. During monitoring, V2 Sync logs update the prior state by block hash.
+  A gap, failed log request or every 32nd block triggers a fresh snapshot.
+- [Sizing](bot/routes.js) estimates the continuous peak for each venue sequence,
+  then evaluates neighboring integer amounts, bounds and the original list.
+  Rounding can change the true discrete optimum. [Ranking](bot/strategy.js)
+  uses surplus after the gas budget and final slippage floor, favoring smaller
+  debt on ties.
+- [Recording](bot/journal.js) stores block hashes, reserves, fee inputs, settings,
+  candidates including rejected quotes, and the winning plan in `blocks`.
+  `outcomes` records the prior signal's modeled result and `reports` stores
+  offline runs. The database grows with recording time and number of sizes.
+  Use separate journals for separate experiments.
+- [Replay](bot/replay.js) prices the selected plan at the next block's end
+  with the original venues, quantities, deadline and output floors. It charges
+  the full gas budget for fills and modeled reverts. Missing successors and
+  unaffordable base fees are unpriced. A final signal is pending. Model results
+  exclude transaction ordering, competition, oracle failures, wallet balances,
+  and price changes caused by earlier hypothetical trades.
+
+The base asset is bridged USDC.e with six decimals. Both strategies assume
+standard V2 pools with a 0.3% input fee. The executor sends tokens directly
+between pairs without router approvals. It measures the actual final balance
+increase before paying the lender and owner. For repayment details see the
+[V2 flash swap guide](https://developers.uniswap.org/docs/protocols/v2/guides/flash-swaps).
+The scanner prices the full 1,200,000 gas limit in USDC.e at the transaction
+fee ceiling using the WPOL pool. Gas is paid in POL and the conversion can change.
 
 ## Optional transactions on Polygon
 
@@ -123,8 +141,7 @@ of source control. The deployer becomes the owner.
 
 1. `npm run deploy:polygon` deploys [FlashLoanPolygon](contracts/FlashLoanPolygon.sol).
    Save the printed `FLASH_LOAN_ADDRESS` in your local configuration. Existing
-   deployments keep their original bytecode. Deploy a new instance to use direct
-   pair settlement. Scanning requires no deployment.
+   deployments keep their original bytecode. Deploy v3 to use two-pool settlement. Scanning requires no deployment.
 2. `npm run execute:polygon` checks the owner, token and router configuration,
    scans once, simulates the selected plan and submits **at most one trade**
    if the limits pass. It reuses the compiled ABI when available. Check the
@@ -133,7 +150,7 @@ of source control. The deployer becomes the owner.
 
 There is no unattended signing loop. The contract restricts execution to its
 owner, who receives the entire surplus. It limits volume to 100,000 USDC.e
-per UTC day, checks the [USDC/USD feed](https://polygonscan.com/address/0xfe4a8cc5b5b2366c1b58bea3858e81843581b2f7)
+per UTC day across both strategies, checks the [USDC/USD feed](https://polygonscan.com/address/0xfe4a8cc5b5b2366c1b58bea3858e81843581b2f7)
 for an update within 24 hours and a value between $0.95 and $1.05, and accepts
 only the expected lender callback for the submitted plan. Bot quotes expire
 after 90 seconds. The owner can call `pause()` and `unpause()`. The owner can

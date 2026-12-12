@@ -1,6 +1,5 @@
 const { existsSync, statSync } = require("node:fs");
 const { join } = require("node:path");
-const { setTimeout: delay } = require("node:timers/promises");
 const { Contract, ContractFactory, JsonRpcProvider, Wallet, getAddress, parseUnits } = require("ethers");
 const { polygon, constructorArgs, settings, scan, report, execute } = require("./strategy");
 
@@ -33,31 +32,41 @@ async function verifyExecutor(executor, wallet) {
   }));
 }
 
-async function watch(provider, options) {
-  const controller = new AbortController();
-  process.once("SIGINT", () => controller.abort());
-  let lastBlock;
-  while (!controller.signal.aborted) {
-    const start = performance.now();
-    try {
-      const result = await scan(provider, polygon, options);
-      if (result.block !== lastBlock) {
-        report(result, polygon);
-        lastBlock = result.block;
+async function analytics(mode) {
+  const { monitor } = require("./monitor");
+  const options = settings(process.env);
+  if (mode === "watch") return monitor(polygon, options);
+  const { Journal } = require("./journal");
+  const path = process.env.JOURNAL_PATH || "data/polygon.sqlite";
+  const journal = new Journal(path);
+  try {
+    if (mode === "history" || mode === "paper") {
+      const count = mode === "history" ? Number(process.argv[3] ?? 20) : 0;
+      if (mode === "history" && (!Number.isInteger(count) || count < 1 || count > 10000)) {
+        throw Error("Use npm run history -- <1..10000>");
       }
-    } catch (error) {
-      console.error("Scan failed:", error.shortMessage || error.message);
+      const limit = mode === "paper" && process.argv[3] ? Number(process.argv[3]) : Infinity;
+      if (limit !== Infinity && (!Number.isInteger(limit) || limit < 1)) throw Error("Invalid paper block limit");
+      await monitor(polygon, options, journal, count, limit);
     }
-    const remaining = Math.max(0, 5000 - (performance.now() - start));
-    await delay(remaining, undefined, { signal: controller.signal }).catch(error => {
-      if (error.name !== "AbortError") throw error;
-    });
+    if (mode === "backtest") {
+      const { replay } = require("./replay");
+      const results = replay(journal.frames(polygon), polygon, options);
+      if (results.blocks < 2) throw Error("Collect at least two blocks with npm run history or npm run paper");
+      journal.recordReport(options, results);
+      console.log("Next-block replay | modeled only", JSON.stringify(results, null, 2));
+    } else {
+      console.log("Recorded observations", JSON.stringify(journal.stats(), null, 2));
+    }
+  } finally {
+    journal.close();
   }
 }
 
 async function main(mode) {
   if (existsSync(".env")) process.loadEnvFile();
-  if (!["scan", "watch", "deploy", "execute"].includes(mode)) throw Error("Unknown command");
+  if (["watch", "paper", "history", "backtest", "stats"].includes(mode)) return analytics(mode);
+  if (!["scan", "deploy", "execute"].includes(mode)) throw Error("Unknown command");
   if (["deploy", "execute"].includes(mode) && process.env.ALLOW_POLYGON_TX !== "yes") {
     throw Error("Polygon transactions disabled");
   }
@@ -67,7 +76,6 @@ async function main(mode) {
   try {
     if ((await provider.getNetwork()).chainId !== 137n) throw Error("Expected Polygon (chain 137)");
     if (mode === "scan") return report(await scan(provider, polygon, settings(process.env)), polygon);
-    if (mode === "watch") return await watch(provider, settings(process.env));
 
     const wallet = signer(provider);
     const artifact = await executorArtifact();

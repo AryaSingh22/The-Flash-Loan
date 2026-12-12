@@ -11,3 +11,7 @@ node_modules/
 /coverage.json
 /contracts Flashloan.zip
 *.log
+/data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

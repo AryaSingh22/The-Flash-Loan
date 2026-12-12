@@ -57,7 +57,7 @@ describe("Polygon V2 flash swaps", function () {
   it("ranks unique sizes by net after price impact and slippage, then settles the winner", async function () {
     const options = settings({ LOAN_USDC: "100, 5000,10000,5000.0" });
     const best = await scan(ethers.provider, market, options);
-    expect(best.checked).to.equal(6);
+    expect(best.checked).to.equal(18);
     expect(best.plan.amount).to.equal(5_000_000_000n);
     expect(best.comparison[1].floorNet).to.equal(best.floorNet);
     expect(best.floorNet).to.be.gt(best.comparison[0].floorNet);
@@ -67,13 +67,14 @@ describe("Polygon V2 flash swaps", function () {
   });
 
   it("matches both V2 routers at every hop for mixed token precisions", async function () {
-    const { snapshot, quoteTriangle } = require("../bot/pools");
+    const { snapshot } = require("../bot/pools");
+    const { price, routes } = require("../bot/routes");
     const { pools } = await snapshot(ethers.provider, market);
     const { usdc, weth, dai } = market;
     for (const reverse of [false, true]) {
       const path = reverse ? [usdc, dai, weth, usdc] : [usdc, weth, dai, usdc];
       let amount = 333_123_456n;
-      const quote = quoteTriangle(pools, market, reverse, amount, 0n);
+      const quote = price(routes(pools, market, "triangle").find(r => r.daiFirst === reverse), amount, 0n);
       for (let i = 0; i < 3; i++) {
         const outputs = await Promise.all(Object.values(fixture.routers).map(async router =>
           (await router.getAmountsOut(amount, path.slice(i, i + 2)))[1]
@@ -114,13 +115,13 @@ describe("Polygon V2 flash swaps", function () {
     const direct = await scan(ethers.provider, market, options);
     const batched = await scan(provider, { ...market, multicall: polygon.multicall }, options);
     expect(calls).to.equal(1);
-    expect(batched.checked).to.equal(40);
+    expect(batched.checked).to.equal(120);
     expect(batched).to.deep.equal(direct);
   });
 
   it("skips balanced pools and reverts a forced loss even with idle USDC.e", async function () {
     const flat = await localMarket({ balanced: true });
-    const quote = await scan(ethers.provider, flat.market, settings());
+    const quote = await scan(ethers.provider, flat.market, settings({ STRATEGY: "triangle" }));
     expect(quote.eligible).to.equal(false);
     expect(quote.net).to.be.lt(0n);
     await expect(execute(flat.executor, quote)).to.be.rejectedWith("configured limits");

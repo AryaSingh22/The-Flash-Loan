@@ -4,7 +4,7 @@ const routerArtifact = require("@uniswap/v2-periphery/build/UniswapV2Router02.js
 const { discoverPairs } = require("../bot/pools");
 const { constructorArgs } = require("../bot/strategy");
 
-async function localMarket({ balanced = false, reverse = false, depth = 1 } = {}) {
+async function localMarket({ balanced = false, reverse = false, depth = 1, spread = false } = {}) {
   if (network.name !== "hardhat") throw Error("Demo requires an in-memory Hardhat network");
   const [owner, other] = await ethers.getSigners();
   const market = {};
@@ -41,9 +41,10 @@ async function localMarket({ balanced = false, reverse = false, depth = 1 } = {}
   const { quick, sushi } = routers;
   await seed(quick, "usdc", "wpol", 1_000_000, 2_000_000);
   for (const router of [quick, sushi]) {
-    await seed(router, "usdc", "weth", 1_000_000 * depth, 500 * depth);
-    await seed(router, "dai", "usdc", 1_000_000 * depth, 1_000_000 * depth);
-    // Supply a controlled price difference only in one WETH/DAI pool.
+    await seed(router, "usdc", "weth", 1_000_000 * depth, (spread === "weth" && router === sushi ? 525 : 500) * depth);
+    const daiBase = spread === "dai" && router === quick ? 1_050_000 : 1_000_000;
+    await seed(router, "dai", "usdc", daiBase * depth, 1_000_000 * depth);
+    // The original triangle fixture changes only the Sushi WETH/DAI price.
     const dai = balanced || router === quick ? 1_000_000 : reverse ? 950_000 : 1_050_000;
     await seed(router, "weth", "dai", 500 * depth, dai * depth);
   }

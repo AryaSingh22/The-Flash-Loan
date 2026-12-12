@@ -31,7 +31,7 @@ async function main() {
   const executor = await ethers.deployContract("FlashLoanPolygon", constructorArgs(polygon));
   // Use a locally mined block for reads so Hardhat selects its local hardfork.
   expect(await discoverPairs(ethers.provider, polygon)).to.deep.equal(polygon.pairs);
-  const options = settings({ LOAN_USDC: "25,100,250" });
+  const options = settings({ LOAN_USDC: "25,100,250", STRATEGY: "triangle" });
   const result = await scan(ethers.provider, polygon, options);
   report(result, polygon);
   await verifyQuotes(result);
@@ -45,6 +45,7 @@ async function main() {
 
   // Create a price difference on this disposable fork using a separate local account.
   const [owner, trader] = await ethers.getSigners();
+  const initial = await network.provider.send("evm_snapshot");
   await network.provider.send("hardhat_setBalance", [trader.address, ethers.toQuantity(ethers.parseEther("2000000"))]);
   const router = await ethers.getContractAt("IUniswapV2Router01", polygon.quick, trader);
   await (await router.swapExactETHForTokens(
@@ -62,6 +63,33 @@ async function main() {
   await execute(executor, trade);
   expect(await usdc.balanceOf(pair)).to.equal(beforePair + trade.repayment - trade.plan.amount);
   expect(await usdc.balanceOf(owner.address)).to.equal(beforeOwner + trade.output - trade.repayment);
+
+  // Restore the untouched fork, then move the WETH/USDC.e pair independently.
+  await network.provider.send("evm_revert", [initial]);
+  await network.provider.send("hardhat_setBalance", [trader.address, ethers.toQuantity(ethers.parseEther("2000000"))]);
+  await (await router.swapExactETHForTokens(
+    1, [polygon.wpol, polygon.weth, polygon.usdc], trader.address, ethers.MaxUint256,
+    { value: ethers.parseEther("1000000") }
+  )).wait();
+  const spread = await scan(ethers.provider, polygon, settings({
+    LOAN_USDC: "25,100,250", STRATEGY: "two-pool", SIZE_MODE: "auto",
+  }));
+  report(spread, polygon);
+  const { source, token, borrow } = spread.plan;
+  const alternative = source === polygon.quick ? polygon.sushi : polygon.quick;
+  const buy = await ethers.getContractAt("IUniswapV2Router01", source);
+  const sell = await ethers.getContractAt("IUniswapV2Router01", alternative);
+  const [debt] = await buy.getAmountsIn(borrow, [polygon.usdc, token]);
+  const [, output] = await sell.getAmountsOut(borrow, [token, polygon.usdc]);
+  expect(spread.repayment).to.equal(debt);
+  expect(spread.output).to.equal(output);
+  const key = token === polygon.dai ? "daiUsdc" : "usdcWeth";
+  const sourcePair = polygon.pairs[key][source === polygon.quick ? 0 : 1];
+  const startBalance = await usdc.balanceOf(sourcePair);
+  const startOwner = await usdc.balanceOf(owner.address);
+  await execute(executor, spread);
+  expect(await usdc.balanceOf(sourcePair)).to.equal(startBalance + debt);
+  expect(await usdc.balanceOf(owner.address)).to.equal(startOwner + output - debt);
 }
 
 main().catch(error => {

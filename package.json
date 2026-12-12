@@ -1,6 +1,6 @@
 {
   "name": "polygon-flash-arbitrage",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "description": "Scan and execute Uniswap V2 flash swap routes on Polygon",
   "license": "MIT",
@@ -17,7 +17,11 @@
     "scan": "node bot/arbitrage-bot.js scan",
     "watch": "node bot/arbitrage-bot.js watch",
     "deploy:polygon": "npm run compile && node bot/arbitrage-bot.js deploy",
-    "execute:polygon": "node bot/arbitrage-bot.js execute"
+    "execute:polygon": "node bot/arbitrage-bot.js execute",
+    "paper": "node bot/arbitrage-bot.js paper",
+    "history": "node bot/arbitrage-bot.js history",
+    "stats": "node bot/arbitrage-bot.js stats",
+    "backtest": "node bot/arbitrage-bot.js backtest"
   },
   "dependencies": {
     "@openzeppelin/contracts": "5.4.0",

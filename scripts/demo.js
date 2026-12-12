@@ -9,6 +9,12 @@ async function main() {
   report(result, market);
   await execute(executor, result);
 
+  console.log("\nTwo-pool simulation | automatic size up to 10,000 USDC.e");
+  const spread = await localMarket({ balanced: true, spread: "weth" });
+  const sized = await scan(ethers.provider, spread.market, settings({ LOAN_USDC: "100,5000,10000", SIZE_MODE: "auto" }));
+  report(sized, spread.market);
+  await execute(spread.executor, sized);
+
   console.log("\nControl run | balanced pools");
   const balanced = await localMarket({ balanced: true });
   const control = await scan(ethers.provider, balanced.market, settings());

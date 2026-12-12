@@ -13,7 +13,7 @@ import {IUniswapV2Callee} from "@uniswap/v2-core/contracts/interfaces/IUniswapV2
 import {IUniswapV2Router01} from "@uniswap/v2-periphery/contracts/interfaces/IUniswapV2Router01.sol";
 import {IAggregatorV3} from "./interfaces/IAggregatorV3.sol";
 
-/// @notice Borrow USDC.e from the USDC.e/WPOL pair and trade a triangle on two V2 routers.
+/// @notice Settle V2 triangles or borrow a token on one venue and sell it on the other.
 contract FlashLoanPolygon is IUniswapV2Callee, Ownable2Step, Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -22,6 +22,16 @@ contract FlashLoanPolygon is IUniswapV2Callee, Ownable2Step, Pausable, Reentranc
         bool daiFirst;
         address[3] routers;
         uint256[3] minOut;
+        uint256 minProfit;
+        uint256 deadline;
+    }
+
+    struct SpreadPlan {
+        uint256 amount; // Maximum USDC.e repayment, also charged to the daily limit.
+        address token;
+        address source;
+        uint256 borrow;
+        uint256 minOut;
         uint256 minProfit;
         uint256 deadline;
     }
@@ -83,11 +93,26 @@ contract FlashLoanPolygon is IUniswapV2Callee, Ownable2Step, Pausable, Reentranc
     }
 
     function initiateFlashLoan(Plan calldata plan) external onlyOwner whenNotPaused nonReentrant {
-        if (plan.amount < 1e6 || plan.amount > MAX_LOAN || plan.minProfit == 0 ||
-            plan.deadline < block.timestamp || plan.deadline > block.timestamp + 5 minutes) revert InvalidPlan();
         for (uint256 i; i < 3; ++i) {
             if ((plan.routers[i] != quick && plan.routers[i] != sushi) || plan.minOut[i] == 0) revert InvalidPlan();
         }
+        _checkLimits(plan.amount, plan.minProfit, plan.deadline);
+        _borrow(lender, usdcIsToken0, plan.amount, abi.encode(false, plan));
+    }
+
+    function initiateSpread(SpreadPlan calldata plan) external onlyOwner whenNotPaused nonReentrant {
+        if ((plan.token != weth && plan.token != dai) || (plan.source != quick && plan.source != sushi)
+            || plan.borrow == 0 || plan.minOut == 0) revert InvalidPlan();
+        _checkLimits(plan.amount, plan.minProfit, plan.deadline);
+        IUniswapV2Factory source = plan.source == quick ? quickFactory : sushiFactory;
+        IUniswapV2Pair pair = IUniswapV2Pair(source.getPair(address(usdc), plan.token));
+        if (address(pair) == address(0)) revert InvalidPlan();
+        _borrow(pair, plan.token < address(usdc), plan.borrow, abi.encode(true, plan));
+    }
+
+    function _checkLimits(uint256 amount, uint256 minProfit, uint256 deadline) private {
+        if (amount < 1e6 || amount > MAX_LOAN || minProfit == 0 ||
+            deadline < block.timestamp || deadline > block.timestamp + 5 minutes) revert InvalidPlan();
 
         (, int256 price,, uint256 updatedAt,) = feed.latestRoundData();
         if (price < 95_000_000 || price > 105_000_000 || updatedAt == 0 ||
@@ -95,35 +120,60 @@ contract FlashLoanPolygon is IUniswapV2Callee, Ownable2Step, Pausable, Reentranc
 
         // Day and volume share one storage slot. DAILY_LIMIT fits in uint64.
         uint64 day = uint64(block.timestamp / 1 days);
-        uint256 used = (volumeDay == day ? dailyVolumeUsed : 0) + plan.amount;
+        uint256 used = (volumeDay == day ? dailyVolumeUsed : 0) + amount;
         if (used > DAILY_LIMIT) revert DailyLimitExceeded();
         volumeDay = day;
         dailyVolumeUsed = uint64(used);
+    }
 
-        bytes memory data = abi.encode(plan);
-        pendingPlan = keccak256(data);
-        lender.swap(usdcIsToken0 ? plan.amount : 0, usdcIsToken0 ? 0 : plan.amount, address(this), data);
+    function _borrow(IUniswapV2Pair pair, bool first, uint256 amount, bytes memory data) private {
+        uint256 amount0 = first ? amount : 0;
+        uint256 amount1 = first ? 0 : amount;
+        pendingPlan = keccak256(abi.encode(address(pair), amount0, amount1, data));
+        pair.swap(amount0, amount1, address(this), data);
         if (pendingPlan != bytes32(0)) revert UnauthorizedCallback();
     }
 
-    // The pair calls back inside swap. Consume the commitment before calling any router.
     function uniswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external override {
-        if (msg.sender != address(lender) || sender != address(this) ||
-            pendingPlan == bytes32(0) || pendingPlan != keccak256(data)) revert UnauthorizedCallback();
+        if (sender != address(this) || pendingPlan == bytes32(0) ||
+            pendingPlan != keccak256(abi.encode(msg.sender, amount0, amount1, data))) revert UnauthorizedCallback();
         delete pendingPlan;
-        Plan memory plan = abi.decode(data, (Plan));
-        if (amount0 != (usdcIsToken0 ? plan.amount : 0) ||
-            amount1 != (usdcIsToken0 ? 0 : plan.amount)) revert UnauthorizedCallback();
+        if (abi.decode(data, (bool))) {
+            (, SpreadPlan memory plan) = abi.decode(data, (bool, SpreadPlan));
+            _spread(plan);
+        } else {
+            (, Plan memory plan) = abi.decode(data, (bool, Plan));
+            uint256 repayment = (plan.amount * 1000 + 996) / 997;
+            _settle(plan.amount, _trade(plan), repayment, plan.minProfit);
+        }
+    }
 
-        uint256 received = _trade(plan);
+    function _spread(SpreadPlan memory plan) private {
+        IUniswapV2Factory venue = plan.source == quick ? sushiFactory : quickFactory;
+        IUniswapV2Pair sale = IUniswapV2Pair(venue.getPair(plan.token, address(usdc)));
+        if (address(sale) == address(0) || address(sale) == msg.sender) revert InvalidPlan();
+        bool baseFirst = address(usdc) < plan.token;
+        (uint112 r0, uint112 r1,) = IUniswapV2Pair(msg.sender).getReserves();
+        (uint256 base, uint256 asset) = baseFirst ? (r0, r1) : (r1, r0);
+        if (plan.borrow >= asset) revert InvalidPlan();
+        // Exact V2 getAmountIn for cross-token repayment. Never exceed the signed debt cap.
+        uint256 repayment = base * plan.borrow * 1000 / ((asset - plan.borrow) * 997) + 1;
+        if (repayment > plan.amount) revert InvalidPlan();
 
-        // V2 charges 0.3% on the input returned to the pair. Round repayment up.
-        uint256 repayment = (plan.amount * 1000 + 996) / 997;
-        if (received < repayment || received - repayment < plan.minProfit) revert InsufficientProfit();
+        uint256 beforeBalance = usdc.balanceOf(address(this));
+        IERC20(plan.token).safeTransfer(address(sale), plan.borrow);
+        _swap(sale, !baseFirst, plan.borrow, plan.minOut, 0, address(this));
+        uint256 received = usdc.balanceOf(address(this)) - beforeBalance;
+        if (received < plan.minOut) revert InsufficientOutput(0);
+        _settle(plan.amount, received, repayment, plan.minProfit);
+    }
+
+    function _settle(uint256 principal, uint256 received, uint256 repayment, uint256 minProfit) private {
+        if (received < repayment || received - repayment < minProfit) revert InsufficientProfit();
         uint256 profit = received - repayment;
         usdc.safeTransfer(msg.sender, repayment);
         usdc.safeTransfer(owner(), profit);
-        emit Settled(owner(), plan.amount, repayment, profit);
+        emit Settled(owner(), principal, repayment, profit);
     }
 
     function _trade(Plan memory plan) private returns (uint256) {
@@ -143,19 +193,23 @@ contract FlashLoanPolygon is IUniswapV2Callee, Ownable2Step, Pausable, Reentranc
         uint256 beforeBalance = usdc.balanceOf(address(this));
         uint256 amount = plan.amount;
         for (uint256 i; i < 3; ++i) {
-            bool inputIsToken0 = tokens[i] < tokens[i + 1];
-            (uint112 r0, uint112 r1,) = pairs[i].getReserves();
-            (uint256 reserveIn, uint256 reserveOut) = inputIsToken0 ? (r0, r1) : (r1, r0);
-            uint256 adjusted = amount * 997;
-            amount = adjusted * reserveOut / (reserveIn * 1000 + adjusted);
-            if (amount < plan.minOut[i]) revert InsufficientOutput(i);
-
             address to = i == 2 ? address(this) : address(pairs[i + 1]);
-            pairs[i].swap(inputIsToken0 ? 0 : amount, inputIsToken0 ? amount : 0, to, "");
+            amount = _swap(pairs[i], tokens[i] < tokens[i + 1], amount, plan.minOut[i], i, to);
         }
         uint256 received = usdc.balanceOf(address(this)) - beforeBalance;
         if (received < plan.minOut[2]) revert InsufficientOutput(2);
         return received;
+    }
+
+    function _swap(IUniswapV2Pair pair, bool first, uint256 amount, uint256 minimum, uint256 leg, address to)
+        private returns (uint256 output)
+    {
+        (uint112 r0, uint112 r1,) = pair.getReserves();
+        (uint256 inputReserve, uint256 outputReserve) = first ? (r0, r1) : (r1, r0);
+        uint256 adjusted = amount * 997;
+        output = adjusted * outputReserve / (inputReserve * 1000 + adjusted);
+        if (output < minimum) revert InsufficientOutput(leg);
+        pair.swap(first ? 0 : output, first ? output : 0, to, "");
     }
 
     function pause() external onlyOwner { _pause(); }

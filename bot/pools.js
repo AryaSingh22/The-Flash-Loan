@@ -1,4 +1,4 @@
-const { Contract, Interface, ZeroAddress } = require("ethers");
+const { Contract, Interface, ZeroAddress, id } = require("ethers");
 
 const pairAbi = new Interface(["function getReserves() view returns (uint112,uint112,uint32)"]);
 const data = pairAbi.encodeFunctionData("getReserves");
@@ -31,11 +31,11 @@ const multicall = new Interface([
 
 // All seven reserves and the chain timestamp come from the same EVM execution.
 // Only eth_call is used. Multicall never receives approvals or transactions.
-async function readReserves(provider, address, targets) {
+async function readReserves(provider, address, targets, blockTag) {
   if (address) {
     const calls = targets.map(target => [target, data]);
     calls.push([address, multicall.encodeFunctionData("getCurrentBlockTimestamp")]);
-    const raw = await provider.call({ to: address, data: multicall.encodeFunctionData("aggregate", [calls]) });
+    const raw = await provider.call({ to: address, blockTag, data: multicall.encodeFunctionData("aggregate", [calls]) });
     const [number, results] = multicall.decodeFunctionResult("aggregate", raw);
     if (results.length !== calls.length) throw Error("Incomplete reserve snapshot");
     const [timestamp] = multicall.decodeFunctionResult("getCurrentBlockTimestamp", results[targets.length]);
@@ -43,7 +43,7 @@ async function readReserves(provider, address, targets) {
   }
 
   // Local fixtures don't deploy Multicall. Pin each concurrent read to one block.
-  const block = await provider.getBlock("latest");
+  const block = await provider.getBlock(blockTag ?? "latest");
   const results = await Promise.all(targets.map(to => to === ZeroAddress
     ? null : provider.call({ to, data, blockTag: block.number })));
   return { block, results };
@@ -56,11 +56,19 @@ function orderedReserves(raw, a, b) {
   return BigInt(a) < BigInt(b) ? [r0, r1] : [r1, r0];
 }
 
-async function snapshot(provider, market) {
-  const { usdc, wpol, pairs } = market;
+function targets(market) {
+  return [market.pairs.lender, ...edges(market).flatMap(([key]) => market.pairs[key])];
+}
+
+async function snapshot(provider, market, blockTag) {
+  const { block, results } = await readReserves(provider, market.multicall, targets(market), blockTag);
+  if (blockTag !== undefined && block.number !== blockTag) throw Error("Mismatched reserve height");
+  return unpack(market, block, [...results].slice(0, 7));
+}
+
+function unpack(market, block, results) {
+  const { usdc, wpol } = market;
   const routes = edges(market);
-  const targets = [pairs.lender, ...routes.flatMap(([key]) => pairs[key])];
-  const { block, results } = await readReserves(provider, market.multicall, targets);
   const lender = orderedReserves(results[0], usdc, wpol);
   if (!lender) throw Error("Unavailable lender");
   const pools = new Map();
@@ -76,7 +84,38 @@ async function snapshot(provider, market) {
     pools.set(a + b, forward);
     pools.set(b + a, reverse);
   }
-  return { block, pools, lender };
+  return { block, pools, lender, results };
+}
+
+const sync = id("Sync(uint112,uint112)");
+
+// Apply canonical Sync events only to the immediately preceding snapshot.
+// Gaps, reorgs and periodic reconciliation require fresh pool reads.
+async function atHead(provider, market, block, previous) {
+  if (previous && block.number === previous.block.number + 1 &&
+      previous.block.hash === block.parentHash && block.number % 32 !== 0) {
+    const addresses = targets(market);
+    const position = new Map(addresses.map((address, i) => [address.toLowerCase(), i]));
+    try {
+      const logs = await provider.getLogs({ blockHash: block.hash, address: addresses, topics: [sync] });
+      const results = previous.results.slice();
+      for (const log of logs.sort((a, b) => a.index - b.index)) {
+        const i = position.get(log.address.toLowerCase());
+        if (i === undefined || log.removed || log.blockHash !== block.hash || log.data.length !== 130) {
+          throw Error("Invalid pool update");
+        }
+        // Sync carries two ABI words. getReserves adds a third (unused timestamp).
+        results[i] = log.data + "0".repeat(64);
+      }
+      return { ...unpack(market, block, results), source: "sync" };
+    } catch {
+      // Some RPCs reject blockHash log filters. Read a full snapshot instead.
+    }
+  }
+  const state = await snapshot(provider, market, block.number);
+  const check = await provider.getBlock(block.number);
+  if (check?.hash !== block.hash) throw Error("Block changed during snapshot");
+  return { ...state, block, source: "snapshot" };
 }
 
 // Exact V2 getAmountIn, using the lender reserves we already read.
@@ -85,30 +124,4 @@ function gasInUsdc([usdc, wpol], cost) {
   return usdc * cost * 1000n / ((wpol - cost) * 997n) + 1n;
 }
 
-// Both venues use V2's 0.3% input fee. Integer division matches the router.
-// The three pairs are distinct, so taking the best output on each leg is optimal.
-function quoteTriangle(pools, market, daiFirst, amount, slippage) {
-  const { usdc, dai, weth } = market;
-  const path = daiFirst ? [usdc, dai, weth, usdc] : [usdc, weth, dai, usdc];
-  const routers = [], minOut = [];
-  let output = amount;
-  for (let i = 0; i < 3; i++) {
-    const adjusted = output * 997n;
-    let best = 0n, selected;
-    for (const pool of pools.get(path[i] + path[i + 1])) {
-      const out = adjusted * pool.output / (pool.input * 1000n + adjusted);
-      if (out > best) {
-        best = out;
-        selected = pool.router;
-      }
-    }
-    const floor = best * (10_000n - slippage) / 10_000n;
-    if (!floor) return null;
-    routers.push(selected);
-    minOut.push(floor);
-    output = best;
-  }
-  return { daiFirst, routers, minOut, output };
-}
-
-module.exports = { gasInUsdc, discoverPairs, snapshot, quoteTriangle };
+module.exports = { atHead, unpack, gasInUsdc, discoverPairs, snapshot };
