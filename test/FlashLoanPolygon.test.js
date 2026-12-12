@@ -1,231 +1,211 @@
 const { expect } = require("chai");
-const { ethers } = require("hardhat");
-const { parseEther, parseUnits } = ethers;
+const { ethers, network } = require("hardhat");
+const { localMarket } = require("../scripts/local-market");
+const { scan, settings, constructorArgs, execute } = require("../bot/strategy");
 
-describe("FlashLoanPolygon", function () {
-  let flashLoan;
-  let owner, user, attacker, feeRecipient;
+describe("Polygon V2 flash swaps", function () {
+  let fixture, executor, owner, other, market, tokens, result, plan, snapshot;
 
-  // Polygon Mainnet addresses
-  const FACTORY = "0x5757371414417b8C6CAad45bAeF941aBc7d3Ab32"; // QuickSwap Factory
-  const ROUTER = "0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff"; // QuickSwap Router
-  const USDC = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"; // USDC on Polygon
-  const WMATIC = "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270"; // WMATIC
-  const WETH = "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619"; // WETH on Polygon
-  const DAI = "0x8f3Cf7ad23Cd3CaDbD9735AFf958023239c6A063"; // DAI on Polygon
-  const CHAINLINK_ORACLE = "0xfE4A8cc5b5B2366C1B58Bea3858e81843581b2F7"; // USDC/USD on Polygon
+  before(async function () {
+    fixture = await localMarket();
+    ({ executor, owner, other, market, tokens } = fixture);
+    result = await scan(ethers.provider, market, settings());
+    plan = result.plan;
+  });
 
   beforeEach(async function () {
-    [owner, user, attacker, feeRecipient] = await ethers.getSigners();
+    snapshot = await network.provider.send("evm_snapshot");
+  });
 
-    const FlashLoanPolygon = await ethers.getContractFactory("FlashLoanPolygon");
-    flashLoan = await FlashLoanPolygon.deploy(
-      FACTORY,
-      ROUTER,
-      USDC,
-      WMATIC,
-      WETH,
-      DAI,
-      CHAINLINK_ORACLE,
-      feeRecipient.address
+  afterEach(async function () {
+    await network.provider.send("evm_revert", [snapshot]);
+  });
+
+  it("quotes three distinct pairs and pays exactly the surplus, preserving dust", async function () {
+    expect(result.eligible).to.equal(true);
+    expect(plan.daiFirst).to.equal(false);
+    expect(plan.routers).to.deep.equal([market.quick, market.sushi, market.quick]);
+    expect(result.repayment).to.equal(100_300_903n);
+    const lender = await executor.lender();
+    const profit = result.output - result.repayment;
+    const beforePair = await tokens.usdc.balanceOf(lender);
+    for (const token of [tokens.usdc, tokens.weth, tokens.dai]) {
+      await token.transfer(executor.target, 123n);
+    }
+    const beforeOwner = await tokens.usdc.balanceOf(owner.address);
+    await expect(executor.initiateFlashLoan(plan, result.tx)).to.emit(executor, "Settled")
+      .withArgs(owner.address, plan.amount, result.repayment, profit);
+    expect(await tokens.usdc.balanceOf(owner.address)).to.equal(beforeOwner + profit);
+    expect(await tokens.usdc.balanceOf(lender)).to.equal(beforePair + result.repayment - plan.amount);
+    expect(await executor.dailyVolumeUsed()).to.equal(plan.amount);
+    for (const token of [tokens.usdc, tokens.weth, tokens.dai]) {
+      expect(await token.balanceOf(executor.target)).to.equal(123n);
+      for (const router of [market.quick, market.sushi]) {
+        expect(await token.allowance(executor.target, router)).to.equal(0n);
+      }
+    }
+  });
+
+  it("chooses and settles the reverse route when DAI buys more WETH", async function () {
+    const reverse = await localMarket({ reverse: true });
+    const trade = await scan(ethers.provider, reverse.market, settings());
+    expect(trade.plan.daiFirst).to.equal(true);
+    expect(trade.eligible).to.equal(true);
+    await expect(reverse.executor.initiateFlashLoan(trade.plan, trade.tx)).to.emit(reverse.executor, "Settled");
+  });
+
+  it("ranks unique sizes by net after price impact and slippage, then settles the winner", async function () {
+    const options = settings({ LOAN_USDC: "100, 5000,10000,5000.0" });
+    const best = await scan(ethers.provider, market, options);
+    expect(best.checked).to.equal(6);
+    expect(best.plan.amount).to.equal(5_000_000_000n);
+    expect(best.comparison[1].floorNet).to.equal(best.floorNet);
+    expect(best.floorNet).to.be.gt(best.comparison[0].floorNet);
+    expect(best.floorNet).to.be.gt(best.comparison[2].floorNet);
+    await expect(executor.initiateFlashLoan(best.plan, best.tx)).to.emit(executor, "Settled")
+      .withArgs(owner.address, best.plan.amount, best.repayment, best.output - best.repayment);
+  });
+
+  it("matches both V2 routers at every hop for mixed token precisions", async function () {
+    const { snapshot, quoteTriangle } = require("../bot/pools");
+    const { pools } = await snapshot(ethers.provider, market, result.block, 1_000_000_000n);
+    const { usdc, weth, dai } = market;
+    for (const reverse of [false, true]) {
+      const path = reverse ? [usdc, dai, weth, usdc] : [usdc, weth, dai, usdc];
+      let amount = 333_123_456n;
+      const quote = quoteTriangle(pools, market, reverse, amount, 0n);
+      for (let i = 0; i < 3; i++) {
+        const outputs = await Promise.all(Object.values(fixture.routers).map(async router =>
+          (await router.getAmountsOut(amount, path.slice(i, i + 2)))[1]
+        ));
+        amount = outputs[0] >= outputs[1] ? outputs[0] : outputs[1];
+        expect(quote.minOut[i]).to.equal(amount);
+      }
+      expect(quote.output).to.equal(amount);
+    }
+  });
+
+  it("skips balanced pools and reverts a forced loss even with idle USDC.e", async function () {
+    const flat = await localMarket({ balanced: true });
+    const quote = await scan(ethers.provider, flat.market, settings());
+    expect(quote.eligible).to.equal(false);
+    expect(quote.net).to.be.lt(0n);
+    await expect(execute(flat.executor, quote)).to.be.rejectedWith("configured limits");
+    await flat.tokens.usdc.transfer(flat.executor.target, plan.amount);
+    await expect(flat.executor.initiateFlashLoan(quote.plan))
+      .to.be.revertedWithCustomError(flat.executor, "InsufficientProfit");
+    expect(await flat.tokens.usdc.balanceOf(flat.executor.target)).to.equal(plan.amount);
+    expect(await flat.executor.dailyVolumeUsed()).to.equal(0n);
+  });
+
+  it("converts the gas ceiling to six-decimal USDC.e and enforces the net floor", async function () {
+    const [budget] = await fixture.routers.quick.getAmountsIn(
+      result.tx.gasLimit * (result.tx.maxFeePerGas ?? result.tx.gasPrice), [market.usdc, market.wpol]
     );
-    await flashLoan.waitForDeployment();
+    expect(result.gasBudget).to.equal(budget);
+    expect(plan.minProfit).to.equal(budget + 1_000_000n);
+    const strict = await scan(ethers.provider, market, settings({ MIN_NET_USDC: "3.6" }));
+    expect(strict.net).to.be.gt(3_600_000n);
+    expect(strict.eligible).to.equal(false); // The slippage floor is below the target.
   });
 
-  describe("Deployment", function () {
-    it("Should deploy with correct parameters", async function () {
-      expect(await flashLoan.factory()).to.equal(FACTORY);
-      expect(await flashLoan.router()).to.equal(ROUTER);
-      expect(await flashLoan.USDC()).to.equal(USDC);
-      expect(await flashLoan.WMATIC()).to.equal(WMATIC);
-      expect(await flashLoan.WETH()).to.equal(WETH);
-      expect(await flashLoan.DAI()).to.equal(DAI);
-      expect(await flashLoan.tokenOracles(USDC)).to.equal(CHAINLINK_ORACLE);
-      expect(await flashLoan.feeRecipient()).to.equal(feeRecipient.address);
-      expect(await flashLoan.owner()).to.equal(feeRecipient.address);
-    });
-
-    it("Should initialize with correct default values", async function () {
-      expect(await flashLoan.protocolFeeBps()).to.equal(100); // 1%
-      expect(await flashLoan.circuitBreakerActive()).to.equal(false);
-      expect(await flashLoan.dailyVolumeUsed()).to.equal(0);
-      expect(await flashLoan.insuranceReserveBalance()).to.equal(0);
-    });
-
-    it("Should initialize default risk configurations", async function () {
-      const usdcConfig = await flashLoan.getAssetRiskConfig(USDC);
-      expect(usdcConfig.maxLoanAmount).to.equal(parseUnits("10000", 6));
-      expect(usdcConfig.ltvRatio).to.equal(9500); // 95%
-      expect(usdcConfig.riskScore).to.equal(100);
-      expect(usdcConfig.isActive).to.equal(true);
-
-      const wethConfig = await flashLoan.getAssetRiskConfig(WETH);
-      expect(wethConfig.maxLoanAmount).to.equal(parseEther("500"));
-      expect(wethConfig.ltvRatio).to.equal(8000); // 80%
-      expect(wethConfig.riskScore).to.equal(300);
-      expect(wethConfig.isActive).to.equal(true);
-    });
+  it("does not pay an extra unit when the exact repayment divides evenly", async function () {
+    const exact = await scan(ethers.provider, market, settings({ LOAN_USDC: "99.7" }));
+    expect(exact.repayment).to.equal(100_000_000n);
+    await expect(executor.initiateFlashLoan(exact.plan)).to.emit(executor, "Settled")
+      .withArgs(owner.address, exact.plan.amount, exact.repayment, exact.output - exact.repayment);
   });
 
-  describe("Access Control", function () {
-    it("Should reject non-owner calls to admin functions", async function () {
-      await expect(
-        flashLoan.connect(attacker).setProtocolFee(200)
-      ).to.be.revertedWithCustomError(flashLoan, "OwnableUnauthorizedAccount");
-
-      await expect(
-        flashLoan.connect(attacker).triggerCircuitBreaker("test")
-      ).to.be.revertedWithCustomError(flashLoan, "OwnableUnauthorizedAccount");
-
-      await expect(
-        flashLoan.connect(attacker).emergencyPause()
-      ).to.be.revertedWithCustomError(flashLoan, "OwnableUnauthorizedAccount");
-    });
-
-    // Note: 2-step ownership transfer is not implemented in this contract
-    // The contract uses standard Ownable from OpenZeppelin v5
+  it("rolls back swaps and volume if the quoted minimum changes", async function () {
+    const minOut = [...plan.minOut];
+    minOut[2] = result.output + 1n;
+    await expect(executor.initiateFlashLoan({ ...plan, minOut }))
+      .to.be.revertedWith("UniswapV2Router: INSUFFICIENT_OUTPUT_AMOUNT");
+    expect(await executor.dailyVolumeUsed()).to.equal(0n);
+    await expect(executor.initiateFlashLoan(plan)).to.emit(executor, "Settled");
   });
 
-  describe("Input Validation", function () {
-    it("Should reject invalid tokens", async function () {
-      await expect(
-        flashLoan.connect(user).initiateFlashLoan(ethers.ZeroAddress, parseUnits("1000", 6), 500)
-      ).to.be.revertedWithCustomError(flashLoan, "InvalidToken");
-    });
-
-    it("Should validate amount bounds", async function () {
-      // Too small
-      await expect(
-        flashLoan.connect(user).initiateFlashLoan(USDC, parseUnits("1", 3), 500)
-      ).to.be.revertedWithCustomError(flashLoan, "InvalidAmount");
-
-      // Too large
-      await expect(
-        flashLoan.connect(user).initiateFlashLoan(USDC, parseUnits("200000", 6), 500)
-      ).to.be.revertedWithCustomError(flashLoan, "InvalidAmount");
-    });
-
-    it("Should validate slippage bounds", async function () {
-      await expect(
-        flashLoan.connect(user).initiateFlashLoan(USDC, parseUnits("1000", 6), 10001)
-      ).to.be.revertedWithCustomError(flashLoan, "SlippageTooHigh");
-    });
-
-    it("Should respect asset-specific loan limits", async function () {
-      // WETH has 500 token limit
-      await expect(
-        flashLoan.connect(user).initiateFlashLoan(WETH, parseEther("600"), 500)
-      ).to.be.revertedWithCustomError(flashLoan, "InvalidAmount");
-    });
+  it("rejects direct callbacks and unsolicited swaps from the real lender", async function () {
+    await expect(executor.uniswapV2Call(executor.target, 1, 0, "0x"))
+      .to.be.revertedWithCustomError(executor, "UnauthorizedCallback");
+    const pair = await ethers.getContractAt("IUniswapV2Pair", await executor.lender());
+    await expect(pair.swap(1, 0, executor.target, "0x01"))
+      .to.be.revertedWithCustomError(executor, "UnauthorizedCallback");
   });
 
-  describe("Circuit Breaker", function () {
-    it("Should allow owner to trigger circuit breaker", async function () {
-      await flashLoan.connect(feeRecipient).triggerCircuitBreaker("Test reason");
-      expect(await flashLoan.circuitBreakerActive()).to.equal(true);
-    });
-
-    it("Should prevent flash loans when circuit breaker is active", async function () {
-      await flashLoan.connect(feeRecipient).triggerCircuitBreaker("Test reason");
-
-      await expect(
-        flashLoan.connect(user).initiateFlashLoan(USDC, parseUnits("1000", 6), 500)
-      ).to.be.revertedWithCustomError(flashLoan, "CircuitBreakerActive");
-    });
-
-    it("Should allow owner to reset circuit breaker", async function () {
-      await flashLoan.connect(feeRecipient).triggerCircuitBreaker("Test reason");
-      expect(await flashLoan.circuitBreakerActive()).to.equal(true);
-
-      await flashLoan.connect(feeRecipient).resetCircuitBreaker();
-      expect(await flashLoan.circuitBreakerActive()).to.equal(false);
-    });
+  it("restricts execution, pausing and recovery to the two-step owner", async function () {
+    await expect(executor.connect(other).initiateFlashLoan(plan))
+      .to.be.revertedWithCustomError(executor, "OwnableUnauthorizedAccount");
+    await expect(executor.connect(other).pause()).to.be.revertedWithCustomError(executor, "OwnableUnauthorizedAccount");
+    await tokens.dai.transfer(executor.target, 50);
+    await expect(executor.recover(market.dai)).to.be.revertedWithCustomError(executor, "ExpectedPause");
+    await executor.pause();
+    await expect(executor.initiateFlashLoan(plan)).to.be.revertedWithCustomError(executor, "EnforcedPause");
+    await executor.transferOwnership(other.address);
+    expect(await executor.owner()).to.equal(owner.address);
+    await executor.connect(other).acceptOwnership();
+    await expect(executor.recover(market.dai)).to.be.revertedWithCustomError(executor, "OwnableUnauthorizedAccount");
+    await executor.connect(other).recover(market.dai);
+    expect(await tokens.dai.balanceOf(other.address)).to.equal(50n);
+    await executor.connect(other).unpause();
+    expect(await executor.paused()).to.equal(false);
   });
 
-  describe("Daily Volume Limits", function () {
-    it("Should track daily volume usage", async function () {
-      const initialVolume = await flashLoan.dailyVolumeUsed();
-      expect(initialVolume).to.equal(0);
-    });
-
-    it("Should reset daily volume after 24 hours", async function () {
-      const usage = await flashLoan.getDailyVolumeUsage();
-      expect(usage.used).to.equal(0);
-      expect(usage.max).to.equal(parseUnits("1000000", 6));
-    });
+  it("rejects an out-of-band or stale reference price and resets daily volume", async function () {
+    await fixture.oracle.setPrice(90_000_000);
+    await expect(executor.initiateFlashLoan(plan)).to.be.revertedWithCustomError(executor, "UnsafePrice");
+    await fixture.oracle.setPrice(100_000_000);
+    await executor.initiateFlashLoan(plan);
+    const day = await executor.volumeDay();
+    await network.provider.send("evm_increaseTime", [86401]);
+    await network.provider.send("evm_mine");
+    const next = await scan(ethers.provider, market, settings());
+    await expect(executor.initiateFlashLoan(next.plan)).to.be.revertedWithCustomError(executor, "UnsafePrice");
+    await fixture.oracle.setPrice(100_000_000);
+    await executor.initiateFlashLoan(next.plan);
+    expect(await executor.volumeDay()).to.be.gt(day);
+    expect(await executor.dailyVolumeUsed()).to.equal(plan.amount);
   });
 
-  describe("Risk Management", function () {
-    it("Should allow owner to update asset risk config", async function () {
-      await flashLoan.connect(feeRecipient).updateAssetRiskConfig(
-        USDC,
-        parseUnits("20000", 6),
-        9000, // 90% LTV
-        200   // Higher risk score
-      );
-
-      const config = await flashLoan.getAssetRiskConfig(USDC);
-      expect(config.maxLoanAmount).to.equal(parseUnits("20000", 6));
-      expect(config.ltvRatio).to.equal(9000);
-      expect(config.riskScore).to.equal(200);
-      expect(config.isActive).to.equal(true);
-    });
-
-    it("Should reject invalid risk configurations", async function () {
-      await expect(
-        flashLoan.connect(feeRecipient).updateAssetRiskConfig(USDC, 0, 5000, 100)
-      ).to.be.revertedWith("Invalid config");
-
-      await expect(
-        flashLoan.connect(feeRecipient).updateAssetRiskConfig(USDC, parseUnits("10000", 6), 15000, 100)
-      ).to.be.revertedWith("Invalid config");
-
-      await expect(
-        flashLoan.connect(feeRecipient).updateAssetRiskConfig(USDC, parseUnits("10000", 6), 5000, 1500)
-      ).to.be.revertedWith("Invalid config");
-    });
+  it("rejects invalid routes, deadlines, and amounts before borrowing", async function () {
+    for (const changes of [
+      { amount: 999_999n }, { amount: 10_000_000_001n }, { minProfit: 0n },
+      { deadline: 1 }, { deadline: plan.deadline + 301 }, { minOut: [1n, 0n, 1n] },
+      { routers: [market.quick, other.address, market.sushi] },
+    ]) {
+      await expect(executor.initiateFlashLoan({ ...plan, ...changes }))
+        .to.be.revertedWithCustomError(executor, "InvalidPlan");
+    }
   });
 
-  describe("Pause Functionality", function () {
-    it("Should allow owner to pause contract", async function () {
-      await flashLoan.connect(feeRecipient).emergencyPause();
-      expect(await flashLoan.paused()).to.equal(true);
-    });
-
-    it("Should prevent flash loans when paused", async function () {
-      await flashLoan.connect(feeRecipient).emergencyPause();
-
-      await expect(
-        flashLoan.connect(user).initiateFlashLoan(USDC, parseUnits("1000", 6), 500)
-      ).to.be.revertedWithCustomError(flashLoan, "EnforcedPause");
-    });
-
-    it("Should allow owner to unpause contract", async function () {
-      await flashLoan.connect(feeRecipient).emergencyPause();
-      expect(await flashLoan.paused()).to.equal(true);
-
-      await flashLoan.connect(feeRecipient).emergencyUnpause();
-      expect(await flashLoan.paused()).to.equal(false);
-    });
+  it("stops at the daily limit after ten maximum-size loans", async function () {
+    const latest = await ethers.provider.getBlock("latest");
+    await network.provider.send("evm_setNextBlockTimestamp", [(Math.floor(latest.timestamp / 86400) + 1) * 86400]);
+    const deep = await localMarket({ depth: 20 });
+    const options = settings({ LOAN_USDC: "10000" });
+    for (let i = 0; i < 10; i++) {
+      const quote = await scan(ethers.provider, deep.market, options);
+      await deep.executor.initiateFlashLoan(quote.plan);
+    }
+    expect(await deep.executor.dailyVolumeUsed()).to.equal(await deep.executor.DAILY_LIMIT());
+    const extra = await scan(ethers.provider, deep.market, settings());
+    await expect(deep.executor.initiateFlashLoan(extra.plan))
+      .to.be.revertedWithCustomError(deep.executor, "DailyLimitExceeded");
   });
 
-  describe("Multi-DEX Arbitrage", function () {
-    it("Should allow adding supported routers", async function () {
-      const newRouter = "0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506"; // SushiSwap Router
-      await flashLoan.connect(feeRecipient).addSupportedRouter(newRouter);
-      expect(await flashLoan.supportedRouters(newRouter)).to.equal(true);
-    });
-
-    it("Should reject invalid router addresses", async function () {
-      await expect(
-        flashLoan.connect(feeRecipient).addSupportedRouter(ethers.ZeroAddress)
-      ).to.be.revertedWith("Invalid router");
-    });
+  it("rejects a deployment with the wrong token precision or no lender", async function () {
+    const factory = await ethers.getContractFactory("FlashLoanPolygon");
+    for (const changes of [{ usdc: market.weth }, { wpol: other.address }]) {
+      await expect(factory.deploy(...constructorArgs({ ...market, ...changes })))
+        .to.be.revertedWithCustomError(factory, "InvalidConfig");
+    }
   });
 
-  // Note: These tests would require forking Polygon mainnet to test actual flash loan execution
-  // For a complete test suite, you would need to:
-  // 1. Fork Polygon mainnet using Hardhat
-  // 2. Impersonate accounts with sufficient token balances
-  // 3. Test actual flash loan execution with real DEX interactions
+  it("requires bounded, exact configuration values", function () {
+    for (const invalid of [
+      { LOAN_USDC: "0" }, { LOAN_USDC: "10001" }, { LOAN_USDC: "1.0000001" },
+      { LOAN_USDC: "1,0" }, { LOAN_USDC: "1,,2" }, { LOAN_USDC: "1,".repeat(20) + "2" },
+      { MIN_NET_USDC: "-1" }, { SLIPPAGE_BPS: "1.25" }, { SLIPPAGE_BPS: "501" },
+    ]) expect(() => settings(invalid)).to.throw();
+  });
 });

@@ -1,347 +1,129 @@
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Solidity](https://img.shields.io/badge/Solidity-^0.8.20-blue.svg)](https://soliditylang.org/)
-[![Hardhat](https://img.shields.io/badge/Hardhat-2.26.3-orange.svg)](https://hardhat.org/)
-[![Polygon](https://img.shields.io/badge/Polygon-137-blueviolet.svg)](https://polygon.technology/)
+# Polygon flash arbitrage
 
-# 🚀 Flash Loan Arbitrage Bot for Polygon
+A command-line scanner and Solidity executor for a three-swap loop on Polygon PoS.
+The bot quotes both directions of **USDC.e → WETH → DAI → USDC.e** and chooses
+QuickSwap V2 or SushiSwap V2 separately for each swap. A QuickSwap USDC.e/WPOL
+pair supplies the flash swap. The executor repays that pair in USDC.e and sends
+the surplus to its owner.
 
-This project is an institutional-grade flash loan arbitrage system specifically designed for the Polygon network. It enables capital-efficient trading without upfront funds by leveraging flash loans across multiple DEXs including QuickSwap and SushiSwap.
+## Run the local demo
 
-## 📋 Table of Contents
+Use Node.js 22.13 or newer in the 22.x line and npm. For a fresh checkout run
 
-- [Overview](#overview)
-- [Architecture](#architecture)
-- [Smart Contracts](#smart-contracts)
-- [Bot Implementation](#bot-implementation)
-- [Installation](#installation)
-- [Testing](#testing)
-- [Deployment](#deployment)
-- [Configuration](#configuration)
-- [Usage](#usage)
-- [Risk Management](#risk-management)
-- [Troubleshooting](#troubleshooting)
-- [Contributing](#contributing)
-- [License](#license)
-- [Disclaimer](#disclaimer)
-
-## 🔍 Overview
-
-The Flash Loan Arbitrage Bot for Polygon enables automated arbitrage opportunities across Polygon's DEX ecosystem. The system is optimized for Polygon's lower gas costs and faster block times while maintaining enterprise-grade security features.
-
-### Key Features
-
-- **Multi-DEX Arbitrage**: Supports QuickSwap, SushiSwap, and other Polygon DEXs
-- **Real-time Monitoring**: Node.js/TypeScript bot for continuous opportunity scanning
-- **Risk Management**: Circuit breakers, daily volume limits, and asset risk configurations
-- **Gas Optimization**: Optimized for Polygon's lower transaction costs
-- **Oracle Integration**: Chainlink price feeds for secure price validation
-- **Enterprise Security**: Reentrancy protection, 2-step ownership, and pausable functionality
-
-## 🏗️ Architecture
-
-```mermaid
-graph TD
-    A[Arbitrage Bot] --> B[FlashLoanPolygon Contract]
-    B --> C[PriceOraclePolygon Contract]
-    C --> D[QuickSwap]
-    C --> E[SushiSwap]
-    C --> F[Chainlink Oracle]
-    B --> G[Risk Management]
-    B --> H[Security Controls]
-```
-
-### Core Components
-
-1. **FlashLoanSecure.sol**: **(Recommended)** Enhanced, secure, and production-ready flash loan contract.
-2. **FlashLoanPolygon.sol**: Polygon-optimized flash loan contract.
-3. **PriceOraclePolygon.sol**: Price oracle for multi-DEX price feeds.
-4. **MockOracle.sol**: Mock Chainlink oracle for testing.
-5. **Arbitrage Bot**: JavaScript/TypeScript implementation for monitoring and execution.
-6. **Deployment Scripts**: Scripts for Mumbai testnet and Polygon mainnet.
-
-## 🔒 Security Analysis
-
-For a detailed breakdown of security features, vulnerabilities fixed, and audit results, please refer to [SECURITY_ANALYSIS.md](SECURITY_ANALYSIS.md).
-
-## 📄 Smart Contracts
-
-### FlashLoanPolygon.sol
-
-The main contract that implements flash loan functionality optimized for Polygon:
-
-- **Gas Optimized**: Uses unchecked blocks and minimal storage writes
-- **Multi-DEX Support**: Can execute arbitrage across multiple DEXs
-- **Risk Management**: Implements circuit breakers, daily volume limits, and asset risk configurations
-- **Oracle Integration**: Uses Chainlink oracles for price validation
-- **Security Features**: Reentrancy protection, 2-step ownership, and pausable functionality
-
-### PriceOraclePolygon.sol
-
-Price oracle contract that provides pricing information from multiple DEXs:
-
-- **Multi-DEX Support**: Supports QuickSwap, SushiSwap, and other Polygon DEXs
-- **TWAP Calculations**: Time-weighted average price calculations
-- **Chainlink Integration**: Integration with Chainlink price feeds
-- **Arbitrage Detection**: Identifies price discrepancies between DEXs
-
-### MockOracle.sol
-
-Mock Chainlink oracle for testing purposes on Mumbai testnet.
-
-## 🤖 Bot Implementation
-
-The arbitrage bot is implemented in both JavaScript and TypeScript:
-
-- **Real-time Monitoring**: Monitors new blocks for arbitrage opportunities
-- **Multi-DEX Scanning**: Scans multiple DEXs for price discrepancies
-- **Profit Calculation**: Calculates profitability including gas costs
-- **Auto-execution**: Automatically executes profitable trades
-- **Risk Management**: Stops execution when gas costs exceed potential profits
-
-## 🚀 Installation
-
-### Prerequisites
-
-- Node.js >= 16.0.0
-- npm >= 7.0.0
-- Hardhat >= 2.26.3
-
-### Setup
-
-```bash
-# Clone the repository
+```sh
 git clone https://github.com/AryaSingh22/The-Flash-Loan.git
 cd The-Flash-Loan
-
-# Install dependencies
-npm install
-
-# Navigate to bot directory and install bot dependencies
-cd bot
-npm install
-cd ..
 ```
 
-## 🧪 Testing
+From the repository root run
 
-### Unit Tests
-
-```bash
-# Run unit tests
-npx hardhat test
-
-# Run security suite (Recommended)
-npx hardhat test test/FlashLoanSecurity.js
-
-# Run reproduction tests (Vulnerability verification)
-npx hardhat test test/Reproduction.test.js
-
-# Run specific test file
-npx hardhat test test/FlashLoanPolygon.test.js
-```
-
-### Fork Tests
-
-```bash
-# Run fork tests (requires Polygon mainnet fork)
-npx hardhat test test/FlashLoanPolygon.fork.test.js
-```
-
-### Coverage and Gas Reports
-
-```bash
-# Run coverage report
-npx hardhat coverage
-
-# Run gas report
-REPORT_GAS=true npx hardhat test
-```
-
-## 📦 Deployment
-
-### Mumbai Testnet
-
-```bash
-# Deploy to Mumbai testnet
-npx hardhat run scripts/deploy-polygon-mumbai.js --network mumbai
-```
-
-### Polygon Mainnet
-
-```bash
-# Deploy to Polygon mainnet
-npx hardhat run scripts/deploy-polygon.js --network polygon
-```
-
-### Verification
-
-```bash
-# Verify contracts on PolygonScan
-npx hardhat verify --network polygon <contract-address> <constructor-args>
-```
-
-## ⚙️ Configuration
-
-### Environment Variables
-
-Create a `.env` file in the bot directory with the following variables:
-
-```env
-# Polygon RPC URL
-POLYGON_RPC_URL=https://polygon-rpc.com/
-
-# Wallet private key (keep this secret!)
-PRIVATE_KEY=your_private_key_here
-
-# Contract addresses (deployed contracts)
-FLASH_LOAN_ADDRESS=your_flash_loan_contract_address_here
-PRICE_ORACLE_ADDRESS=your_price_oracle_contract_address_here
-
-# Explorer API keys for verification
-POLYGONSCAN_API_KEY=your_polygonscan_api_key_here
-```
-
-### Network Configuration
-
-The project is configured to work with the following networks:
-
-1. **Polygon Mainnet**
-   - Chain ID: 137
-   - RPC URL: https://polygon-rpc.com/
-
-2. **Mumbai Testnet**
-   - Chain ID: 80001
-   - RPC URL: https://rpc-mumbai.maticvigil.com/
-
-## 📈 Usage
-
-### 1. Compile Contracts
-
-```bash
-npx hardhat compile
-```
-
-### 2. Deploy Contracts
-
-```bash
-# For Mumbai testnet
-npx hardhat run scripts/deploy-polygon-mumbai.js --network mumbai
-
-# For Polygon mainnet
-npx hardhat run scripts/deploy-polygon.js --network polygon
-```
-
-### 3. Run the Bot
-
-```bash
-# Navigate to bot directory
-cd bot
-
-# Run the bot
+```sh
+npm ci
 npm start
+npm test
 ```
 
-### 4. Monitor Logs
+No wallet, RPC, or separate bot install is needed. The demo deploys two Uniswap
+V2 factories and routers on Hardhat, funds real pair contracts with test tokens
+and runs the same strategy used by the scanner. The first market has a synthetic
+price difference. The second has balanced pools.
 
-The bot will output logs showing:
-- Current gas prices
-- Block processing
-- Arbitrage opportunities found
-- Transaction execution results
-
-## 🛡️ Risk Management
-
-### Slippage Protection
-
-The system implements slippage protection with configurable limits to prevent losses from price movements during trade execution.
-
-### Circuit Breakers
-
-Circuit breakers automatically pause the system when abnormal conditions are detected:
-- Daily volume limits
-- Price deviation thresholds
-- Recursion depth limits
-
-### Daily Limits
-
-- **Daily Volume Limit**: 1,000,000 tokens
-- **Maximum Recursion Depth**: 3 levels
-- **Asset-Specific Risk Configurations**: Per-token limits and risk scores
-
-## 🔧 Troubleshooting
-
-### Common Issues
-
-1. **Compilation Errors**
-   ```bash
-   # Clean and recompile
-   npx hardhat clean
-   npx hardhat compile
-   ```
-
-2. **Network Connection Issues**
-   - Verify RPC URLs in configuration
-   - Check network connectivity
-   - Ensure sufficient funds for gas
-
-3. **Bot Execution Issues**
-   - Check environment variables
-   - Verify contract addresses
-   - Ensure private key has sufficient funds
-
-### Debugging
-
-```bash
-# Enable verbose logging
-DEBUG=flashloan:* npm start
+```text
+100.0 USDC.e -> WETH -> DAI -> USDC.e | QuickSwap / SushiSwap / QuickSwap
+Settled | owner received 3.725392 USDC.e before gas
+Control run | balanced pools
+Skip: below minimum after gas and slippage
 ```
 
-## 🤝 Contributing
+These values come from the fixture. They say nothing about available live returns.
+The test suite checks repayment, payout, both directions, stale prices, slippage,
+authorization, daily limits and rollback. The compiler comes from the lockfile.
 
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
+## Scan Polygon without a wallet
 
-### Code Standards
+Copy [.env.example](.env.example) to `.env` in the root. The example uses a
+public RPC. You can replace it with your own HTTPS Polygon endpoint (chain 137).
+In PowerShell, if you don't already have a configuration, run
 
-- **Solidity**: Follow [Solidity Style Guide](https://docs.soliditylang.org/en/latest/style-guide.html)
-- **JavaScript/TypeScript**: ESLint configuration provided
-- **Testing**: Minimum 95% code coverage required
-- **Documentation**: All functions must include NatSpec comments
+```powershell
+Copy-Item .env.example .env
+npm run scan
+```
 
-## 📄 License
+| Command | Behavior |
+| --- | --- |
+| `npm run scan` | Quote the latest block once and print the best direction, venues, repayment, gas budget and estimated net. |
+| `npm run watch` | Poll every five seconds, skip already processed blocks and stop with Ctrl+C. |
+| `npm run test:fork` | Read Polygon state into a disposable local Hardhat fork. Requires an RPC that permits fork reads. |
+| `npm run compile` | Compile the contract and regenerate its ABI locally. |
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+Scan and watch never sign transactions. The fork check first requires the callback
+and all swaps to reach an intentionally impossible profit threshold. It then
+uses simulated funds to change a pool price on the local copy and checks exact
+repayment and payout. No fork transactions are broadcast. Fork results depend
+on current liquidity, oracle freshness and RPC access.
 
-## ⚠️ Disclaimer
+### Quote settings
 
-**IMPORTANT**: This software is provided "as is" without warranty. Flash loan arbitrage involves significant financial risks including:
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LOAN_USDC` | 100 | One amount or up to 20 comma-separated amounts, each from 1 to 10,000 USDC.e |
+| `MIN_NET_USDC` | 1 | Required positive USDC.e surplus after the estimated gas budget |
+| `SLIPPAGE_BPS` | 30 | Tolerance against each quoted output, from 0 to 500 basis points |
 
-- **Smart Contract Risk**: Potential bugs or exploits
-- **Market Risk**: Price volatility and slippage
-- **Gas Risk**: Network congestion and failed transactions
-- **Regulatory Risk**: Changing legal landscape
+To compare sizes, set `LOAN_USDC=25,100,250` in `.env` and run `npm run scan`.
+The scanner prints the best estimated net for each size after slippage and gas.
+It ranks the two directions for each amount and selects the highest net, breaking
+ties in favor of a smaller loan. Only listed amounts are considered for execution.
+The largest amount can produce less profit because larger swaps move the pool price.
 
-**Always perform thorough testing and risk assessment before deploying to mainnet with real funds.**
+The base asset is **bridged USDC.e** with six decimals. See [strategy.js](bot/strategy.js)
+for token and venue addresses. The [pool reader](bot/pools.js) reads V2 reserves
+at a single block and reuses them for all sizes. It skips unavailable pairs and
+loans that exceed the lender's available liquidity. Each direction visits three
+distinct pairs, so the first swap leaves the next pool unchanged. The fork test
+compares the calculated outputs with the deployed routers.
 
----
+The [V2 same-token repayment](https://developers.uniswap.org/docs/protocols/v2/guides/flash-swaps)
+is rounded up to the next whole base unit when needed. The bot prices the full
+1,200,000 gas limit at the transaction fee ceiling and quotes the USDC.e needed
+to buy that amount of WPOL. It requires the final slippage-adjusted output to
+cover repayment, this budget and the net target. Gas is actually paid in POL.
+The conversion is an estimate and can change before inclusion.
 
-## 📞 Support & Contact
+## Optional transactions on Polygon
 
-- **📧 Email**: [singharya2209@gmail.com]
-- **🐛 Issues**: [GitHub Issues](https://github.com/AryaSingh22/The-Flash-Loan/issues)
-- **💬 Discussions**: [GitHub Discussions](https://github.com/AryaSingh22/The-Flash-Loan/discussions)
-- **📱 Twitter**: [@ARYA_SINGH_BAIS]
+**Unaudited software.** Deployment and submitted trades spend real POL.
+A reverted transaction can still cost gas. The scanner's quotes do not guarantee
+inclusion or profit. Review the code, RPC and addresses independently before
+using a funded account. The USDC/USD reference feed cannot verify the value of
+the bridged asset or the integrity of its bridge.
 
----
+Only the following two commands can broadcast. Both require
+`ALLOW_POLYGON_TX=yes`, an explicit positive `MAX_GAS_GWEI` fee cap and a
+`POLYGON_PRIVATE_KEY` supplied privately through the environment. Keep keys out
+of source control. The deployer becomes the owner.
 
+1. `npm run deploy:polygon` deploys [FlashLoanPolygon](contracts/FlashLoanPolygon.sol).
+   Save the printed `FLASH_LOAN_ADDRESS` in your local configuration. This version
+   has a new ABI and requires a new deployment.
+2. `npm run execute:polygon` checks the owner, token and router configuration,
+   scans once, simulates the selected plan and submits **at most one trade**
+   if the limits pass. Check the transaction hash before retrying a failed wait.
+3. Reset `ALLOW_POLYGON_TX=no` and remove the key from the environment when done.
 
-<div align="center">
+There is no unattended signing loop. The contract restricts execution to its
+owner, who receives the entire surplus. It limits volume to 100,000 USDC.e
+per UTC day, checks the [USDC/USD feed](https://polygonscan.com/address/0xfe4a8cc5b5b2366c1b58bea3858e81843581b2f7)
+for an update within 24 hours and a value between $0.95 and $1.05, and accepts
+only the expected lender callback for the submitted plan. Bot quotes expire
+after 90 seconds. The owner can call `pause()` and `unpause()`. The owner can
+recover tokens with `recover(token)` only while paused. Ownership changes
+require acceptance by the new owner.
 
-**Built with ❤️ for the DeFi Community**
+The implementation targets [QuickSwap V2](https://docs.quickswap.exchange/overview/contracts-and-addresses)
+and the [Polygon SushiSwap router](https://polygonscan.com/address/0x1b02da8cb0d097eb8d57a175b88c7d8b47997506).
+It assumes standard ERC-20 transfers and a V2 lender charging 0.3% on input.
+Earlier BSC and Mumbai prototypes remain in Git history.
 
-*Empowering the next generation of decentralized finance on Polygon*
-
-</div>
+Original project by Arya Singh · MIT

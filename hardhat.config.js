@@ -1,61 +1,24 @@
-require("@nomicfoundation/hardhat-toolbox");
-require("hardhat-gas-reporter");
-require("solidity-coverage");
+require("@nomicfoundation/hardhat-ethers");
+require("@nomicfoundation/hardhat-chai-matchers");
+const { subtask } = require("hardhat/config");
+const { TASK_COMPILE_SOLIDITY_GET_SOLC_BUILD } = require("hardhat/builtin-tasks/task-names");
 
-/** @type import('hardhat/config').HardhatUserConfig */
+// Compile with the exact solc-js from package-lock, including on offline machines.
+const solc = require("solc");
+const version = solc.version().split("+")[0];
+subtask(TASK_COMPILE_SOLIDITY_GET_SOLC_BUILD).setAction(async ({ solcVersion }) => {
+  if (solcVersion !== version) throw new Error("Compiler version mismatch");
+  return {
+    compilerPath: require.resolve("solc/soljson.js"),
+    isSolcJs: true,
+    version,
+    longVersion: solc.version(),
+  };
+});
+
 module.exports = {
   solidity: {
-    version: "0.8.20",
-    settings: {
-      optimizer: {
-        enabled: true,
-        runs: 200,
-      },
-      viaIR: true, // Re-enabling viaIR
-    },
-  },
-  networks: {
-    hardhat: {
-      // Disable forking for tests
-    },
-    bsc: {
-      url: process.env.BSC_RPC_URL || "https://bsc-dataseed1.binance.org/",
-      accounts: process.env.PRIVATE_KEY ? [process.env.PRIVATE_KEY] : [],
-      chainId: 56,
-    },
-    bscTestnet: {
-      url: process.env.BSC_TESTNET_RPC_URL || "https://data-seed-prebsc-1-s1.binance.org:8545/",
-      accounts: process.env.PRIVATE_KEY ? [process.env.PRIVATE_KEY] : [],
-      chainId: 97,
-    },
-    // Polygon Mainnet
-    polygon: {
-      url: process.env.POLYGON_RPC_URL || "https://polygon-rpc.com/",
-      accounts: process.env.PRIVATE_KEY ? [process.env.PRIVATE_KEY] : [],
-      chainId: 137,
-    },
-    // Polygon Mumbai Testnet
-    mumbai: {
-      url: process.env.MUMBAI_RPC_URL || "https://rpc-mumbai.maticvigil.com/",
-      accounts: process.env.PRIVATE_KEY ? [process.env.PRIVATE_KEY] : [],
-      chainId: 80001,
-    },
-  },
-  gasReporter: {
-    enabled: process.env.REPORT_GAS !== undefined,
-    currency: "USD",
-    gasPrice: 5,
-    showMethodSig: true,
-  },
-  etherscan: {
-    apiKey: {
-      bsc: process.env.BSCSCAN_API_KEY || "",
-      bscTestnet: process.env.BSCSCAN_API_KEY || "",
-      polygon: process.env.POLYGONSCAN_API_KEY || "",
-      polygonMumbai: process.env.POLYGONSCAN_API_KEY || "",
-    },
-  },
-  mocha: {
-    timeout: 60000,
+    version,
+    settings: { optimizer: { enabled: true, runs: 200 }, evmVersion: "paris" },
   },
 };
