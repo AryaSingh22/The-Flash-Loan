@@ -1,49 +1,88 @@
-const { Contract, ZeroAddress } = require("ethers");
-const { abi: routerAbi } = require("@uniswap/v2-periphery/build/IUniswapV2Router01.json");
-const { abi: factoryAbi } = require("@uniswap/v2-core/build/IUniswapV2Factory.json");
-const { abi: pairAbi } = require("@uniswap/v2-core/build/IUniswapV2Pair.json");
+const { Contract, Interface, ZeroAddress } = require("ethers");
 
-// A V2 pair orders its reserves by ascending token address. Store both directions
-// so every loan size and both triangles use exactly the same snapshot.
-async function readPool(factory, tokenA, tokenB, provider, blockTag) {
-  const address = await factory.getPair(tokenA, tokenB, { blockTag });
-  if (address === ZeroAddress) return null;
-  const pair = new Contract(address, pairAbi, provider);
-  const [r0, r1] = await pair.getReserves({ blockTag });
-  if (!r0 || !r1) return null;
-  return BigInt(tokenA) < BigInt(tokenB) ? [r0, r1] : [r1, r0];
+const pairAbi = new Interface(["function getReserves() view returns (uint112,uint112,uint32)"]);
+const data = pairAbi.encodeFunctionData("getReserves");
+
+function edges({ usdc, weth, dai }) {
+  return [["usdcWeth", usdc, weth], ["wethDai", weth, dai], ["daiUsdc", dai, usdc]];
 }
 
-async function snapshot(provider, market, blockTag, gasCost) {
-  const { usdc, wpol, weth, dai, quick, sushi } = market;
-  const edges = [[usdc, weth], [weth, dai], [dai, usdc]];
-  const pools = new Map();
-  const venues = await Promise.all([quick, sushi].map(async address => {
-    const router = new Contract(address, routerAbi, provider);
-    const factory = new Contract(await router.factory({ blockTag }), factoryAbi, provider);
-    return { router, factory };
+// Run during local setup and fork verification. Polygon's existing V2 pairs
+// are fixed by their factories, so live scans only need fresh reserves.
+async function discoverPairs(provider, market) {
+  const factories = await Promise.all([market.quick, market.sushi].map(async address => {
+    const router = new Contract(address, ["function factory() view returns (address)"], provider);
+    return new Contract(await router.factory(), ["function getPair(address,address) view returns (address)"], provider);
   }));
-
-  const [lender, [gasBudget], ...reserves] = await Promise.all([
-    readPool(venues[0].factory, usdc, wpol, provider, blockTag),
-    venues[0].router.getAmountsIn(gasCost, [usdc, wpol], { blockTag }),
-    ...edges.map(([a, b]) => Promise.all(venues.map(({ factory }) =>
-      readPool(factory, a, b, provider, blockTag)
-    ))),
+  const pairs = {};
+  await Promise.all([
+    factories[0].getPair(market.usdc, market.wpol).then(address => { pairs.lender = address; }),
+    ...edges(market).map(async ([key, a, b]) => {
+      pairs[key] = await Promise.all(factories.map(factory => factory.getPair(a, b)));
+    }),
   ]);
-  if (!lender || !gasBudget) throw Error("Unavailable lender or gas conversion");
-  for (const [i, [a, b]] of edges.entries()) {
+  return pairs;
+}
+
+const multicall = new Interface([
+  "function aggregate((address target,bytes callData)[]) view returns (uint256 blockNumber,bytes[] results)",
+  "function getCurrentBlockTimestamp() view returns (uint256)",
+]);
+
+// All seven reserves and the chain timestamp come from the same EVM execution.
+// Only eth_call is used. Multicall never receives approvals or transactions.
+async function readReserves(provider, address, targets) {
+  if (address) {
+    const calls = targets.map(target => [target, data]);
+    calls.push([address, multicall.encodeFunctionData("getCurrentBlockTimestamp")]);
+    const raw = await provider.call({ to: address, data: multicall.encodeFunctionData("aggregate", [calls]) });
+    const [number, results] = multicall.decodeFunctionResult("aggregate", raw);
+    if (results.length !== calls.length) throw Error("Incomplete reserve snapshot");
+    const [timestamp] = multicall.decodeFunctionResult("getCurrentBlockTimestamp", results[targets.length]);
+    return { block: { number: Number(number), timestamp: Number(timestamp) }, results };
+  }
+
+  // Local fixtures don't deploy Multicall. Pin each concurrent read to one block.
+  const block = await provider.getBlock("latest");
+  const results = await Promise.all(targets.map(to => to === ZeroAddress
+    ? null : provider.call({ to, data, blockTag: block.number })));
+  return { block, results };
+}
+
+function orderedReserves(raw, a, b) {
+  if (!raw) return null;
+  const [r0, r1] = pairAbi.decodeFunctionResult("getReserves", raw);
+  if (!r0 || !r1) return null;
+  return BigInt(a) < BigInt(b) ? [r0, r1] : [r1, r0];
+}
+
+async function snapshot(provider, market) {
+  const { usdc, wpol, pairs } = market;
+  const routes = edges(market);
+  const targets = [pairs.lender, ...routes.flatMap(([key]) => pairs[key])];
+  const { block, results } = await readReserves(provider, market.multicall, targets);
+  const lender = orderedReserves(results[0], usdc, wpol);
+  if (!lender) throw Error("Unavailable lender");
+  const pools = new Map();
+  let index = 1;
+  for (const [, a, b] of routes) {
     const forward = [], reverse = [];
-    for (const [j, pair] of reserves[i].entries()) {
+    for (const router of [market.quick, market.sushi]) {
+      const pair = orderedReserves(results[index++], a, b);
       if (!pair) continue;
-      const router = venues[j].router.target;
       forward.push({ router, input: pair[0], output: pair[1] });
       reverse.push({ router, input: pair[1], output: pair[0] });
     }
     pools.set(a + b, forward);
     pools.set(b + a, reverse);
   }
-  return { pools, gasBudget, available: lender[0] };
+  return { block, pools, lender };
+}
+
+// Exact V2 getAmountIn, using the lender reserves we already read.
+function gasInUsdc([usdc, wpol], cost) {
+  if (cost <= 0n || cost >= wpol) throw Error("Gas conversion exceeds available liquidity");
+  return usdc * cost * 1000n / ((wpol - cost) * 997n) + 1n;
 }
 
 // Both venues use V2's 0.3% input fee. Integer division matches the router.
@@ -72,4 +111,4 @@ function quoteTriangle(pools, market, daiFirst, amount, slippage) {
   return { daiFirst, routers, minOut, output };
 }
 
-module.exports = { snapshot, quoteTriangle };
+module.exports = { gasInUsdc, discoverPairs, snapshot, quoteTriangle };

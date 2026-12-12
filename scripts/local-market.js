@@ -1,6 +1,7 @@
 const { ethers, network } = require("hardhat");
 const factoryArtifact = require("@uniswap/v2-core/build/UniswapV2Factory.json");
 const routerArtifact = require("@uniswap/v2-periphery/build/UniswapV2Router02.json");
+const { discoverPairs } = require("../bot/pools");
 const { constructorArgs } = require("../bot/strategy");
 
 async function localMarket({ balanced = false, reverse = false, depth = 1 } = {}) {
@@ -46,6 +47,7 @@ async function localMarket({ balanced = false, reverse = false, depth = 1 } = {}
     const dai = balanced || router === quick ? 1_000_000 : reverse ? 950_000 : 1_050_000;
     await seed(router, "weth", "dai", 500 * depth, dai * depth);
   }
+  market.pairs = await discoverPairs(ethers.provider, market);
   const executor = await ethers.deployContract("FlashLoanPolygon", constructorArgs(market));
   return { owner, other, oracle, tokens, routers, market, executor };
 }

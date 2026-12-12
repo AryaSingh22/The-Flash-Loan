@@ -11,12 +11,13 @@
     "start": "npm run demo",
     "demo": "hardhat run scripts/demo.js --network hardhat",
     "compile": "hardhat compile",
+    "benchmark": "hardhat run scripts/benchmark.js --network hardhat",
     "test": "hardhat test --network hardhat",
     "test:fork": "hardhat run scripts/check-fork.js --network hardhat",
     "scan": "node bot/arbitrage-bot.js scan",
     "watch": "node bot/arbitrage-bot.js watch",
     "deploy:polygon": "npm run compile && node bot/arbitrage-bot.js deploy",
-    "execute:polygon": "npm run compile && node bot/arbitrage-bot.js execute"
+    "execute:polygon": "node bot/arbitrage-bot.js execute"
   },
   "dependencies": {
     "@openzeppelin/contracts": "5.4.0",

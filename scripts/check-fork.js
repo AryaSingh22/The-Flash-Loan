@@ -1,10 +1,16 @@
 const { ethers, network } = require("hardhat");
 const { existsSync } = require("node:fs");
+const { discoverPairs } = require("../bot/pools");
 const { expect } = require("chai");
 const { polygon, constructorArgs, settings, scan, report, execute } = require("../bot/strategy");
 
-async function verifyQuotes({ plan, block, output }) {
+async function verifyQuotes({ plan, block, output, tx, gasBudget }) {
   const { usdc, dai, weth } = polygon;
+  const quick = await ethers.getContractAt("IUniswapV2Router01", polygon.quick);
+  const [budget] = await quick.getAmountsIn(
+    tx.gasLimit * (tx.maxFeePerGas ?? tx.gasPrice), [usdc, polygon.wpol], { blockTag: block }
+  );
+  expect(gasBudget).to.equal(budget);
   const path = plan.daiFirst ? [usdc, dai, weth, usdc] : [usdc, weth, dai, usdc];
   let amount = plan.amount;
   for (const [i, venue] of plan.routers.entries()) {
@@ -23,6 +29,8 @@ async function main() {
   if (!jsonRpcUrl) throw Error("Set POLYGON_RPC_URL");
   await network.provider.send("hardhat_reset", [{ forking: { jsonRpcUrl } }]);
   const executor = await ethers.deployContract("FlashLoanPolygon", constructorArgs(polygon));
+  // Use a locally mined block for reads so Hardhat selects its local hardfork.
+  expect(await discoverPairs(ethers.provider, polygon)).to.deep.equal(polygon.pairs);
   const options = settings({ LOAN_USDC: "25,100,250" });
   const result = await scan(ethers.provider, polygon, options);
   report(result, polygon);

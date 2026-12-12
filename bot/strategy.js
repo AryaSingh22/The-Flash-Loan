@@ -1,13 +1,21 @@
 const { parseUnits, formatUnits } = require("ethers");
-const { snapshot, quoteTriangle } = require("./pools");
+const { gasInUsdc, snapshot, quoteTriangle } = require("./pools");
 
 const polygon = {
+  multicall: "0xcA11bde05977b3631167028862bE2a173976CA11",
   usdc: "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174", // Bridged USDC.e, 6 decimals
   wpol: "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270",
   weth: "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619",
   dai: "0x8f3Cf7ad23Cd3CaDbD9735AFf958023239c6A063",
   quick: "0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff",
   sushi: "0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506",
+  // Each trading pair lists QuickSwap first, SushiSwap second. Verified by test:fork.
+  pairs: {
+    lender: "0x6e7a5FAFcec6BB1e78bAE2A1F0B612012BF14827",
+    usdcWeth: ["0x853Ee4b2A13f8a742d64C8F088bE7bA2131f670d", "0x34965ba0ac2451A34a0471F04CCa3F990b8dea27"],
+    wethDai: ["0x4A35582a710E1F4b2030A3F826DA20BfB6703C09", "0x6FF62bfb8c12109E8000935A6De54daD83a4f39f"],
+    daiUsdc: ["0xf04adBF75cDFc5eD26eeA4bbbb991DB002036Bdd", "0xCD578F016888B57F1b1e3f887f392F0159E26747"],
+  },
   feed: "0xfE4A8cc5b5B2366C1B58Bea3858e81843581b2F7",
 };
 
@@ -33,43 +41,39 @@ function settings(env = {}) {
 const gasLimit = 1_200_000n;
 
 async function scan(provider, market, options) {
-  const [block, fees] = await Promise.all([provider.getBlock("latest"), provider.getFeeData()]);
+  const [{ block, pools, lender }, fees] = await Promise.all([snapshot(provider, market), provider.getFeeData()]);
   const gasPrice = fees.maxFeePerGas ?? fees.gasPrice;
   if (!block || !gasPrice || gasPrice < 0n) throw Error("Missing block or gas price");
   const tx = fees.maxFeePerGas != null && fees.maxPriorityFeePerGas != null
     ? { gasLimit, maxFeePerGas: gasPrice, maxPriorityFeePerGas: fees.maxPriorityFeePerGas }
     : { gasLimit, gasPrice };
 
-  const { pools, gasBudget, available } = await snapshot(provider, market, block.number, gasLimit * gasPrice);
-  const candidates = [];
+  const gasBudget = gasInUsdc(lender, gasLimit * gasPrice);
+  let best, checked = 0;
+  const comparison = [];
   for (const amount of options.amounts) {
-    if (amount >= available) continue;
+    const row = { amount, floorNet: undefined };
+    comparison.push(row);
+    if (amount >= lender[0]) continue;
     const repayment = (amount * 1000n + 996n) / 997n;
     for (const daiFirst of [false, true]) {
       const quote = quoteTriangle(pools, market, daiFirst, amount, options.slippage);
       if (!quote) continue;
       const { routers, minOut, output } = quote;
       const floorNet = minOut[2] - repayment - gasBudget;
-      candidates.push({
+      checked++;
+      if (row.floorNet === undefined || floorNet > row.floorNet) row.floorNet = floorNet;
+      // A smaller loan wins ties. Build a plan only when the leader changes.
+      if (best && (floorNet < best.floorNet || (floorNet === best.floorNet && amount >= best.plan.amount))) continue;
+      best = {
         plan: { amount, daiFirst, routers, minOut, minProfit: options.minNet + gasBudget, deadline: block.timestamp + 90 },
         output, repayment, net: output - repayment - gasBudget, floorNet,
         eligible: floorNet >= options.minNet,
-      });
+      };
     }
   }
-  if (!candidates.length) throw Error("No complete route with sufficient liquidity for these sizes");
-  // Rank by surplus after slippage, then prefer the smaller loan on a tie.
-  candidates.sort((a, b) => {
-    if (a.floorNet !== b.floorNet) return a.floorNet > b.floorNet ? -1 : 1;
-    return Number(a.plan.amount - b.plan.amount);
-  });
-  const best = candidates[0];
-  const bySize = new Map();
-  for (const { plan, floorNet } of candidates) {
-    if (!bySize.has(plan.amount)) bySize.set(plan.amount, floorNet);
-  }
-  const comparison = options.amounts.map(amount => ({ amount, floorNet: bySize.get(amount) }));
-  return { ...best, block: block.number, tx, gasBudget, checked: candidates.length, comparison };
+  if (!best) throw Error("No complete route with sufficient liquidity for these sizes");
+  return { ...best, block: block.number, tx, gasBudget, checked, comparison };
 }
 
 function report(result, market) {

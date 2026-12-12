@@ -68,7 +68,7 @@ describe("Polygon V2 flash swaps", function () {
 
   it("matches both V2 routers at every hop for mixed token precisions", async function () {
     const { snapshot, quoteTriangle } = require("../bot/pools");
-    const { pools } = await snapshot(ethers.provider, market, result.block, 1_000_000_000n);
+    const { pools } = await snapshot(ethers.provider, market);
     const { usdc, weth, dai } = market;
     for (const reverse of [false, true]) {
       const path = reverse ? [usdc, dai, weth, usdc] : [usdc, weth, dai, usdc];
@@ -83,6 +83,39 @@ describe("Polygon V2 flash swaps", function () {
       }
       expect(quote.output).to.equal(amount);
     }
+  });
+
+  it("gets the same quote from one batched contract read for all 20 sizes", async function () {
+    const { polygon } = require("../bot/strategy");
+    const abi = new ethers.Interface([
+      "function aggregate((address target,bytes callData)[]) returns (uint256,bytes[])",
+      "function getCurrentBlockTimestamp() returns (uint256)",
+    ]);
+    const block = await ethers.provider.getBlock("latest");
+    let calls = 0;
+    const provider = {
+      getFeeData: () => ethers.provider.getFeeData(),
+      async call({ to, data }) {
+        calls++;
+        expect(to).to.equal(polygon.multicall);
+        const [requests] = abi.decodeFunctionData("aggregate", data);
+        expect(requests).to.have.length(8);
+        const results = await Promise.all(requests.map(({ target, callData }) => {
+          if (target === to) {
+            expect(callData).to.equal(abi.encodeFunctionData("getCurrentBlockTimestamp"));
+            return abi.encodeFunctionResult("getCurrentBlockTimestamp", [block.timestamp]);
+          }
+          return ethers.provider.call({ to: target, data: callData, blockTag: block.number });
+        }));
+        return abi.encodeFunctionResult("aggregate", [block.number, results]);
+      },
+    };
+    const options = settings({ LOAN_USDC: Array.from({ length: 20 }, (_, i) => 10 * (i + 1)).join(",") });
+    const direct = await scan(ethers.provider, market, options);
+    const batched = await scan(provider, { ...market, multicall: polygon.multicall }, options);
+    expect(calls).to.equal(1);
+    expect(batched.checked).to.equal(40);
+    expect(batched).to.deep.equal(direct);
   });
 
   it("skips balanced pools and reverts a forced loss even with idle USDC.e", async function () {
@@ -116,13 +149,33 @@ describe("Polygon V2 flash swaps", function () {
       .withArgs(owner.address, exact.plan.amount, exact.repayment, exact.output - exact.repayment);
   });
 
-  it("rolls back swaps and volume if the quoted minimum changes", async function () {
-    const minOut = [...plan.minOut];
-    minOut[2] = result.output + 1n;
-    await expect(executor.initiateFlashLoan({ ...plan, minOut }))
-      .to.be.revertedWith("UniswapV2Router: INSUFFICIENT_OUTPUT_AMOUNT");
-    expect(await executor.dailyVolumeUsed()).to.equal(0n);
+  it("rolls back the full route on slippage at any leg", async function () {
+    for (let leg = 0; leg < 3; leg++) {
+      const minOut = [...plan.minOut];
+      minOut[leg] = ethers.MaxUint256;
+      await expect(executor.initiateFlashLoan({ ...plan, minOut }))
+        .to.be.revertedWithCustomError(executor, "InsufficientOutput").withArgs(leg);
+      expect(await executor.dailyVolumeUsed()).to.equal(0n);
+    }
     await expect(executor.initiateFlashLoan(plan)).to.emit(executor, "Settled");
+  });
+
+  it("sends intermediate outputs directly between the selected pairs without approvals", async function () {
+    const { usdcWeth, wethDai, daiUsdc } = market.pairs;
+    const tx = await executor.initiateFlashLoan(plan, result.tx);
+    const receipt = await tx.wait();
+    const transfers = receipt.logs.filter(log => log.topics[0] === ethers.id("Transfer(address,address,uint256)"))
+      .map(log => tokens.usdc.interface.parseLog(log).args);
+    expect(transfers.map(({ from, to }) => [from, to])).to.deep.equal([
+      [market.pairs.lender, executor.target],
+      [executor.target, usdcWeth[0]],
+      [usdcWeth[0], wethDai[1]],
+      [wethDai[1], daiUsdc[0]],
+      [daiUsdc[0], executor.target],
+      [executor.target, market.pairs.lender],
+      [executor.target, owner.address],
+    ]);
+    expect(receipt.logs.some(log => log.topics[0] === ethers.id("Approval(address,address,uint256)"))).to.equal(false);
   });
 
   it("rejects direct callbacks and unsolicited swaps from the real lender", async function () {

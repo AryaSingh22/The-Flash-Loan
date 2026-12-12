@@ -1,4 +1,5 @@
-const { existsSync } = require("node:fs");
+const { existsSync, statSync } = require("node:fs");
+const { join } = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
 const { Contract, ContractFactory, JsonRpcProvider, Wallet, getAddress, parseUnits } = require("ethers");
 const { polygon, constructorArgs, settings, scan, report, execute } = require("./strategy");
@@ -14,13 +15,22 @@ function signer(provider) {
   return new Wallet(key, provider);
 }
 
-async function verifyExecutor(executor, wallet) {
-  const fields = ["usdc", "weth", "dai", "quick", "sushi", "feed"];
-  for (const field of fields) {
-    if (await executor[field]() !== polygon[field]) throw Error(`Unexpected executor setting: ${field}`);
+// Deployment always compiles. For an existing deployment only the ABI is needed.
+async function executorArtifact() {
+  const source = "contracts/FlashLoanPolygon.sol";
+  const file = join(__dirname, "..", "artifacts", source, "FlashLoanPolygon.json");
+  if (!existsSync(file) || statSync(file).mtimeMs < statSync(join(__dirname, "..", source)).mtimeMs) {
+    await require("hardhat").run("compile");
   }
-  if (await executor.owner() !== wallet.address) throw Error("Executor belongs to another wallet");
-  if (await executor.paused()) throw Error("Executor paused");
+  return require(file);
+}
+
+async function verifyExecutor(executor, wallet) {
+  const { usdc, weth, dai, quick, sushi, feed, pairs } = polygon;
+  const expected = { usdc, weth, dai, quick, sushi, feed, lender: pairs.lender, owner: wallet.address, paused: false };
+  await Promise.all(Object.entries(expected).map(async ([field, value]) => {
+    if (await executor[field]() !== value) throw Error(`Unexpected executor setting: ${field}`);
+  }));
 }
 
 async function watch(provider, options) {
@@ -28,16 +38,18 @@ async function watch(provider, options) {
   process.once("SIGINT", () => controller.abort());
   let lastBlock;
   while (!controller.signal.aborted) {
+    const start = performance.now();
     try {
-      if (await provider.getBlockNumber() !== lastBlock) {
-        const result = await scan(provider, polygon, options);
+      const result = await scan(provider, polygon, options);
+      if (result.block !== lastBlock) {
         report(result, polygon);
         lastBlock = result.block;
       }
     } catch (error) {
       console.error("Scan failed:", error.shortMessage || error.message);
     }
-    await delay(5000, undefined, { signal: controller.signal }).catch(error => {
+    const remaining = Math.max(0, 5000 - (performance.now() - start));
+    await delay(remaining, undefined, { signal: controller.signal }).catch(error => {
       if (error.name !== "AbortError") throw error;
     });
   }
@@ -58,7 +70,7 @@ async function main(mode) {
     if (mode === "watch") return await watch(provider, settings(process.env));
 
     const wallet = signer(provider);
-    const artifact = require("../artifacts/contracts/FlashLoanPolygon.sol/FlashLoanPolygon.json");
+    const artifact = await executorArtifact();
     const feeCap = parseUnits(required("MAX_GAS_GWEI"), "gwei");
     if (feeCap <= 0n) throw Error("MAX_GAS_GWEI must be positive");
     if (mode === "deploy") {
@@ -78,8 +90,10 @@ async function main(mode) {
     }
 
     const executor = new Contract(getAddress(required("FLASH_LOAN_ADDRESS")), artifact.abi, wallet);
-    await verifyExecutor(executor, wallet);
-    const result = await scan(provider, polygon, settings(process.env));
+    const [result] = await Promise.all([
+      scan(provider, polygon, settings(process.env)),
+      verifyExecutor(executor, wallet),
+    ]);
     report(result, polygon);
     if (!result.eligible) return;
     if ((result.tx.maxFeePerGas ?? result.tx.gasPrice) > feeCap) throw Error("Above MAX_GAS_GWEI");
